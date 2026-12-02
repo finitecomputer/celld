@@ -23,6 +23,13 @@
 //! whatever it lists, public or not. Under `CELLD_EGRESS_PUBLIC_ONLY`, an
 //! address of this machine's own is refused too, list or no list, however
 //! public it is: a Worker never reaches its own node's listeners.
+//!
+//! fork: but for the services an operator names one by one
+//! (`CELLD_EGRESS_SERVICES`, [`Services`]): each a host and a port, such as
+//! the sign-in service and the code store a single-node box runs beside
+//! its node on loopback. A listed host reaches whatever it resolves to (or
+//! is), this machine's own addresses included, on its listed ports alone;
+//! another port of it is refused, and nothing else is opened.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, OnceLock};
@@ -353,9 +360,16 @@ pub fn allowed() -> Option<&'static Allow> {
     (!allow.is_empty()).then_some(allow)
 }
 
-/// Checks `CELLD_EGRESS_ALLOW` at start: it parses, and it is set only
-/// beside `CELLD_EGRESS_PUBLIC_ONLY=1`, which it widens.
+/// Checks `CELLD_EGRESS_ALLOW` and `CELLD_EGRESS_SERVICES` at start: each
+/// parses, and each is set only beside `CELLD_EGRESS_PUBLIC_ONLY=1`, which
+/// it widens.
 pub fn validate() -> anyhow::Result<()> {
+    if let Some(raw) = crate::env_vars::value("CELLD_EGRESS_SERVICES")? {
+        let services = Services::parse(&raw).map_err(|e| anyhow::anyhow!("CELLD_EGRESS_SERVICES: {e}"))?;
+        if !services.is_empty() && !crate::env_vars::flag("CELLD_EGRESS_PUBLIC_ONLY", false)? {
+            anyhow::bail!("CELLD_EGRESS_SERVICES opens services beside CELLD_EGRESS_PUBLIC_ONLY=1, which is not set: without it a Worker's egress is open already");
+        }
+    }
     let Some(raw) = crate::env_vars::value("CELLD_EGRESS_ALLOW")? else {
         return Ok(());
     };
@@ -364,6 +378,101 @@ pub fn validate() -> anyhow::Result<()> {
         anyhow::bail!("CELLD_EGRESS_ALLOW widens CELLD_EGRESS_PUBLIC_ONLY=1, which is not set: without it a Worker's egress is open already");
     }
     Ok(())
+}
+
+/// The most services `CELLD_EGRESS_SERVICES` names.
+pub const SERVICES_MAX: usize = 32;
+
+/// The local services an operator opens beside public-only egress
+/// (`CELLD_EGRESS_SERVICES`), a comma-separated list of `host:port`: a host
+/// name, exactly, or an IP address (`[v6]:port` for IPv6), and its port.
+/// A listed host is reached on its listed ports at whatever it resolves to,
+/// this machine's own addresses and loopback included: the operator's own
+/// services beside the node, such as a box's sign-in service and code
+/// store. Every other port of a listed host is refused, whatever it
+/// resolves to, so a name that reaches one service reaches no other.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Services {
+    entries: Vec<(String, u16)>,
+}
+
+impl Services {
+    /// The list `raw` names (`CELLD_EGRESS_SERVICES`), or why it is refused.
+    pub fn parse(raw: &str) -> Result<Services, String> {
+        let mut services = Services::default();
+        let entries: Vec<&str> = raw.split(',').map(str::trim).filter(|e| !e.is_empty()).collect();
+        if entries.len() > SERVICES_MAX {
+            return Err(format!("{} entries, more than {SERVICES_MAX}", entries.len()));
+        }
+        for entry in entries {
+            let not = || format!("{entry:?} is no host:port (a host name or an IP address, and a port from 1 to 65535)");
+            if entry.len() > ALLOW_ENTRY_MAX_BYTES {
+                return Err(format!("an entry is longer than {ALLOW_ENTRY_MAX_BYTES} bytes"));
+            }
+            let (host, port) = entry.rsplit_once(':').ok_or_else(not)?;
+            let port = port.parse::<u16>().ok().filter(|p| *p > 0 && !port.starts_with('+')).ok_or_else(not)?;
+            let host = match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+                Some(v6) => v6.parse::<Ipv6Addr>().map_err(|_| not())?.to_string(),
+                None if host.parse::<Ipv4Addr>().is_ok() => host.to_string(),
+                None => {
+                    let name = name_of(host);
+                    if !valid_name(&name) {
+                        return Err(not());
+                    }
+                    name
+                }
+            };
+            if !services.entries.contains(&(host.clone(), port)) {
+                services.entries.push((host, port));
+            }
+        }
+        Ok(services)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// A host as the list keeps it: a name lower case, an address as it
+    /// prints (an IPv6 literal without its brackets).
+    fn key(host: &str) -> String {
+        let host = bare(host);
+        match host.parse::<IpAddr>() {
+            Ok(ip) => ip.to_string(),
+            Err(_) => name_of(host),
+        }
+    }
+
+    /// Whether `host` is a listed service's host, on any port.
+    pub fn names(&self, host: &str) -> bool {
+        let key = Services::key(host);
+        self.entries.iter().any(|(h, _)| *h == key)
+    }
+
+    /// Whether `host:port` is a listed service.
+    pub fn admits(&self, host: &str, port: u16) -> bool {
+        let key = Services::key(host);
+        self.entries.iter().any(|(h, p)| *h == key && *p == port)
+    }
+
+    /// The refusal for another port of a listed service's host.
+    fn port_refused(&self, host: &str, port: u16) -> Option<EgressRefused> {
+        (self.names(host) && !self.admits(host, port)).then(|| {
+            let key = Services::key(host);
+            let ports: Vec<String> = self.entries.iter().filter(|(h, _)| *h == key).map(|(_, p)| p.to_string()).collect();
+            EgressRefused(format!("egress refused: {host} is a local service on port {} alone, not {port}", ports.join(", ")))
+        })
+    }
+}
+
+/// This node's local services (`CELLD_EGRESS_SERVICES`), when it names any.
+pub fn services() -> Option<&'static Services> {
+    static SERVICES: OnceLock<Services> = OnceLock::new();
+    let services = SERVICES.get_or_init(|| {
+        let raw = crate::env_vars::value("CELLD_EGRESS_SERVICES").expect("validated CELLD_EGRESS_SERVICES").unwrap_or_default();
+        Services::parse(&raw).expect("validated CELLD_EGRESS_SERVICES")
+    });
+    (!services.is_empty()).then_some(services)
 }
 
 /// Why a request was refused. `fetch` rejects with this message, as do
@@ -449,10 +558,25 @@ fn own_refused(ip: IpAddr, own: Own) -> Option<EgressRefused> {
 }
 
 /// The refusal for a URL whose host is an IP literal this node keeps out:
-/// its own, or a non-public one its allowlist does not open.
+/// its own, or a non-public one its allowlist does not open; and, fork, for
+/// a URL to a local service's host on a port it is not listed on. A listed
+/// service (`Services`) is never refused here.
 pub fn literal_refused(url: &str) -> Option<EgressRefused> {
     let parsed = reqwest::Url::parse(url).ok()?;
-    host_refused(parsed.host_str()?, is_public, allowed(), own_address)
+    url_refused(parsed.host_str()?, parsed.port_or_known_default()?, services())
+}
+
+/// `literal_refused` of a URL's host and port, under `services`.
+fn url_refused(host: &str, port: u16, services: Option<&Services>) -> Option<EgressRefused> {
+    if let Some(s) = services {
+        if s.admits(host, port) {
+            return None;
+        }
+        if let Some(refused) = s.port_refused(host, port) {
+            return Some(refused);
+        }
+    }
+    host_refused(host, is_public, allowed(), own_address)
 }
 
 /// The refusal for a redirect, when this node limits egress.
@@ -492,8 +616,19 @@ async fn public_addrs(
     port: u16,
     public: fn(IpAddr) -> bool,
     allow: Option<&Allow>,
+    services: Option<&Services>,
     own: Own,
 ) -> Result<Vec<SocketAddr>, DialError> {
+    // fork: a listed local service reaches what it resolves to, its own
+    // addresses included; another port of its host nothing (`Services`)
+    if let Some(s) = services {
+        if s.admits(host, port) {
+            return tokio::net::lookup_host((bare(host), port)).await.map(Iterator::collect).map_err(DialError::Io);
+        }
+        if let Some(refused) = s.port_refused(host, port) {
+            return Err(DialError::Refused(refused));
+        }
+    }
     if let Some(refused) = host_refused(host, public, allow, own) {
         return Err(DialError::Refused(refused));
     }
@@ -528,6 +663,8 @@ pub struct Policy {
     public: Option<fn(IpAddr) -> bool>,
     /// What the operator opens beside it (`CELLD_EGRESS_ALLOW`).
     allow: Option<&'static Allow>,
+    /// The local services it opens, one port each (`CELLD_EGRESS_SERVICES`).
+    services: Option<&'static Services>,
     /// Whether an address is this machine's own, refused whenever `public`
     /// limits anything (`own_address`).
     own: Own,
@@ -542,15 +679,15 @@ impl std::fmt::Debug for Policy {
 impl Policy {
     /// No limit: a node without the setting, celld's own connections, and an
     /// object's own container port, which the node handed it (`getTcpPort`).
-    pub const OPEN: Policy = Policy { public: None, allow: None, own: own_address };
+    pub const OPEN: Policy = Policy { public: None, allow: None, services: None, own: own_address };
 
     /// Public addresses only.
-    pub const PUBLIC: Policy = Policy { public: Some(is_public), allow: None, own: own_address };
+    pub const PUBLIC: Policy = Policy { public: Some(is_public), allow: None, services: None, own: own_address };
 
     /// This node's rule for a Worker's socket.
     pub fn node() -> Policy {
         if public_only() {
-            Policy { allow: allowed(), ..Policy::PUBLIC }
+            Policy { allow: allowed(), services: services(), ..Policy::PUBLIC }
         } else {
             Policy::OPEN
         }
@@ -562,7 +699,7 @@ impl Policy {
         let Some(public) = self.public else {
             return tokio::net::TcpStream::connect((host, port)).await.map_err(DialError::Io);
         };
-        let addrs = public_addrs(host, port, public, self.allow, self.own).await?;
+        let addrs = public_addrs(host, port, public, self.allow, self.services, self.own).await?;
         tokio::net::TcpStream::connect(&addrs[..]).await.map_err(DialError::Io)
     }
 }
@@ -573,7 +710,16 @@ struct PublicOnlyResolver;
 impl reqwest::dns::Resolve for PublicOnlyResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         Box::pin(async move {
-            match public_addrs(name.as_str(), 0, is_public, allowed(), own_address).await {
+            // fork: a local service's host resolves whole; its port is the
+            // URL's, which `literal_refused` checked before the request and
+            // each redirect (reqwest's resolver is told the name alone)
+            if services().is_some_and(|s| s.names(name.as_str())) {
+                return match tokio::net::lookup_host((bare(name.as_str()), 0)).await {
+                    Ok(all) => Ok(Box::new(all.collect::<Vec<_>>().into_iter()) as reqwest::dns::Addrs),
+                    Err(error) => Err(Box::new(error) as Box<dyn std::error::Error + Send + Sync>),
+                };
+            }
+            match public_addrs(name.as_str(), 0, is_public, allowed(), None, own_address).await {
                 Ok(public) => Ok(Box::new(public.into_iter()) as reqwest::dns::Addrs),
                 Err(DialError::Refused(refused)) => Err(Box::new(refused) as Box<dyn std::error::Error + Send + Sync>),
                 Err(DialError::Io(error)) => Err(Box::new(error) as Box<dyn std::error::Error + Send + Sync>),
@@ -612,7 +758,7 @@ pub(crate) mod tests {
     /// A rule under which loopback stands in for the public internet (and
     /// so is no address of this machine's), so a test can watch an allowed
     /// dial land without leaving the machine.
-    pub(crate) const LOOPBACK_IS_PUBLIC: Policy = Policy { public: Some(|ip| ip.is_loopback()), allow: None, own: |_| Ok(false) };
+    pub(crate) const LOOPBACK_IS_PUBLIC: Policy = Policy { public: Some(|ip| ip.is_loopback()), allow: None, services: None, own: |_| Ok(false) };
 
     /// Hosts a public-only rule refuses, as `connect()` and a URL name them:
     /// loopback, private, link-local (the metadata service), shared,
@@ -669,9 +815,9 @@ pub(crate) mod tests {
     // Valid: a public literal is kept as it is, with no lookup.
     #[tokio::test]
     async fn a_public_literal_is_kept() {
-        let addrs = public_addrs("1.1.1.1", 443, is_public, None, own_address).await.unwrap();
+        let addrs = public_addrs("1.1.1.1", 443, is_public, None, None, own_address).await.unwrap();
         assert_eq!(addrs, ["1.1.1.1:443".parse::<SocketAddr>().unwrap()]);
-        let addrs = public_addrs("[2606:4700::1111]", 443, is_public, None, own_address).await.unwrap();
+        let addrs = public_addrs("[2606:4700::1111]", 443, is_public, None, None, own_address).await.unwrap();
         assert_eq!(addrs, ["[2606:4700::1111]:443".parse::<SocketAddr>().unwrap()]);
     }
 
@@ -810,9 +956,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_listed_literal_is_kept() {
         let a = Allow::parse("10.255.0.0/16").unwrap();
-        let addrs = public_addrs("10.255.0.1", 80, is_public, Some(&a), own_address).await.unwrap();
+        let addrs = public_addrs("10.255.0.1", 80, is_public, Some(&a), None, own_address).await.unwrap();
         assert_eq!(addrs, ["10.255.0.1:80".parse::<SocketAddr>().unwrap()]);
-        let message = match public_addrs("10.254.0.1", 80, is_public, Some(&a), own_address).await {
+        let message = match public_addrs("10.254.0.1", 80, is_public, Some(&a), None, own_address).await {
             Err(DialError::Refused(refused)) => refused.0,
             other => panic!("expected a refusal, got {other:?}"),
         };
@@ -838,14 +984,14 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_never_name_with_a_public_answer_is_refused() {
         let allow = Allow::parse("wiki.internal,!one.one.one.one").unwrap();
-        match public_addrs("one.one.one.one", 80, is_public, Some(&allow), own_address).await {
+        match public_addrs("one.one.one.one", 80, is_public, Some(&allow), None, own_address).await {
             Err(DialError::Refused(refused)) => assert!(refused.0.starts_with("egress refused: "), "{}", refused.0),
             Err(DialError::Io(error)) => eprintln!("skipped: one.one.one.one does not resolve here ({error})"),
             Ok(addrs) => panic!("a `!` name reached {addrs:?}"),
         }
         // the same, offline: loopback stands in for the public internet
         let allow = Allow::parse("wiki.internal,!localhost").unwrap();
-        let kept = public_addrs("localhost", 80, |ip| ip.is_loopback(), Some(&allow), |_| Ok(false)).await;
+        let kept = public_addrs("localhost", 80, |ip| ip.is_loopback(), Some(&allow), None, |_| Ok(false)).await;
         assert!(matches!(kept, Err(DialError::Refused(_))), "{kept:?}");
     }
 
@@ -870,7 +1016,7 @@ pub(crate) mod tests {
     async fn with_no_list_an_own_address_is_refused() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let everything_public = Policy { public: Some(|_| true), allow: None, own: own_address };
+        let everything_public = Policy { public: Some(|_| true), allow: None, services: None, own: own_address };
         for host in ["127.0.0.1", "localhost"] {
             let message = refusal(everything_public.connect(host, port).await);
             assert!(message.starts_with("egress refused: "), "{host}: {message}");
@@ -938,7 +1084,7 @@ pub(crate) mod tests {
             // public literals are no address of this node's
             for host in ["1.1.1.1", "[2606:4700::1111]"] {
                 assert!(host_refused(host, is_public, None, own_address).is_none(), "{host}");
-                let kept = public_addrs(host, 443, is_public, None, own_address).await;
+                let kept = public_addrs(host, 443, is_public, None, None, own_address).await;
                 assert!(kept.is_ok(), "{host}: {:?}", kept.err().map(|e| e.to_string()));
             }
             // with IPv6 sockets refused (IPv6 off), a public IPv6 address is
@@ -953,7 +1099,7 @@ pub(crate) mod tests {
                 }
             }
             // the node's own address stays shut, however public the rule calls it
-            let everything_public = Policy { public: Some(|_| true), allow: None, own: own_address };
+            let everything_public = Policy { public: Some(|_| true), allow: None, services: None, own: own_address };
             let message = refusal(everything_public.connect(&own.to_string(), port).await);
             assert_eq!(message, format!("egress refused: {own} is this node's own address"));
             // the review's reproduction, where the internet is reachable
@@ -1035,5 +1181,61 @@ pub(crate) mod tests {
     fn local_routes_name_the_hosts_addresses() {
         let trie = "Main:\n  +-- 0.0.0.0/0 3 0 5\n     |-- 0.0.0.0\n        /0 universe UNICAST\n     +-- 192.168.8.0/24 2 0 2\n        |-- 192.168.8.0\n           /24 link UNICAST\n        |-- 192.168.8.197\n           /32 host LOCAL\n        |-- 192.168.8.200\n           /32 host LOCAL\n        |-- 192.168.8.255\n           /32 link BROADCAST\nLocal:\n  +-- 127.0.0.0/8 2 0 2\n     +-- 127.0.0.0/31 1 0 0\n        |-- 127.0.0.0\n           /8 host LOCAL\n        |-- 127.0.0.1\n           /32 host LOCAL\n     |-- 100.101.102.103\n        /32 host LOCAL\n";
         assert_eq!(local_v4(trie), [ip("192.168.8.197"), ip("192.168.8.200"), ip("127.0.0.1"), ip("100.101.102.103")]);
+    }
+
+    /// Goal (fork): a box opens its own services, each on its port, beside
+    /// public-only egress: a listed host:port parses as the list keeps it
+    /// (a name lower case, an address as it prints); anything malformed,
+    /// portless or past the bound is refused at start, saying why.
+    #[test]
+    fn services_parse_as_host_and_port() {
+        let s = Services::parse(" Door.Example.NET:443, 127.0.0.1:8792,[::1]:9000 ,door.example.net:443").unwrap();
+        assert_eq!(s.entries, vec![("door.example.net".to_string(), 443), ("127.0.0.1".to_string(), 8792), ("::1".to_string(), 9000)]);
+        assert!(s.admits("door.example.net.", 443) && s.admits("DOOR.example.net", 443));
+        assert!(s.admits("127.0.0.1", 8792) && s.admits("[::1]", 9000));
+        assert!(!s.admits("door.example.net", 8802) && s.names("door.example.net"));
+        assert!(!s.names("127.0.0.2") && !s.names("other.example.net"));
+        for bad in ["door.example.net", "door.example.net:0", "door.example.net:+443", "door.example.net:70000", ":443", "*.example.net:443", "[::1:443", "a b:443"] {
+            let e = Services::parse(bad).unwrap_err();
+            assert!(e.contains("host:port"), "{bad}: {e}");
+        }
+        let many: Vec<String> = (1..=SERVICES_MAX + 1).map(|p| format!("s.example.net:{p}")).collect();
+        assert!(Services::parse(&many.join(",")).unwrap_err().contains("more than"));
+        assert!(Services::parse("").unwrap().is_empty());
+    }
+
+    /// Goal (fork): a listed service's host reaches nothing but its listed
+    /// ports, whatever it resolves to: another port of it is refused before
+    /// a connection, a listed literal is never refused as non-public, and an
+    /// unlisted loopback literal still is. Replay: asked twice, the same.
+    #[test]
+    fn a_service_host_reaches_its_ports_alone() {
+        let s = Services::parse("door.example.net:443,127.0.0.1:8792").unwrap();
+        for _ in 0..2 {
+            assert!(url_refused("door.example.net", 443, Some(&s)).is_none());
+            assert!(url_refused("127.0.0.1", 8792, Some(&s)).is_none());
+            let other = url_refused("door.example.net", 8802, Some(&s)).unwrap().0;
+            assert_eq!(other, "egress refused: door.example.net is a local service on port 443 alone, not 8802");
+            let literal = url_refused("127.0.0.1", 8802, Some(&s)).unwrap().0;
+            assert!(literal.starts_with("egress refused: "), "{literal}");
+            assert!(url_refused("127.0.0.1", 8792, None).is_some(), "without the list, loopback stays shut");
+        }
+    }
+
+    /// Goal (fork): a socket to a listed service lands on this machine's own
+    /// loopback, which public-only egress otherwise never reaches; the same
+    /// host on another port, and loopback unlisted, are refused.
+    #[tokio::test]
+    async fn sockets_reach_a_listed_local_service() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let services: &'static Services = Box::leak(Box::new(Services::parse(&format!("localhost:{port}")).unwrap()));
+        let rule = Policy { services: Some(services), ..Policy::PUBLIC };
+        let stream = rule.connect("localhost", port).await.unwrap();
+        first_accepted_is(&listener, &stream).await;
+        let message = refusal(rule.connect("localhost", port.wrapping_add(1).max(1)).await);
+        assert!(message.contains("local service on port"), "{message}");
+        let message = refusal(Policy::PUBLIC.connect("localhost", port).await);
+        assert!(message.starts_with("egress refused: "), "{message}");
     }
 }
