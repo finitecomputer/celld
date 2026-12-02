@@ -112,3 +112,59 @@ fn a_conditional_put_of_a_big_stream_is_applied_as_r2_applies_it() {
     let (status, after) = put(&format!("key=after&if=absent&sha256={sum}"), BIG, b'a');
     assert_eq!((status, &after["stored"]), (200, &serde_json::json!(true)), "what they held was given back: {after}");
 }
+
+/// Two of these, abandoned, hold nearly all every conditional body may
+/// hold, node-wide.
+const ABANDONED: usize = 250 << 20;
+
+#[test]
+fn an_abandoned_conditional_put_gives_back_what_it_held() {
+    let dir = tempfile::tempdir().unwrap();
+    project(dir.path(), WORKER, &[]);
+    let config = dir.path().join("wrangler.jsonc");
+    let with_bucket = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace(r#""durable_objects""#, r#""r2_buckets": [{ "binding": "BLOBS", "bucket_name": "blobs" }],
+  "durable_objects""#);
+    std::fs::write(&config, with_bucket).unwrap();
+    let dev = Dev::start(dir.path());
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let client = reqwest::Client::new();
+    let port = dev.port;
+    let put = move |client: reqwest::Client, query: String, size: usize| async move {
+        let url = format!("http://127.0.0.1:{port}/?{query}");
+        let chunks = (0..size.div_ceil(1 << 20)).map(move |i| Ok::<_, std::io::Error>(vec![b'a'; (size - i * (1 << 20)).min(1 << 20)]));
+        let response = client.put(url).body(reqwest::Body::wrap_stream(futures_util::stream::iter(chunks))).send().await.unwrap();
+        (response.status().as_u16(), response.json::<serde_json::Value>().await.unwrap())
+    };
+
+    runtime.block_on(async {
+        // two writers send most of a body, then go quiet
+        let writers = (0..2)
+            .map(|i| {
+                let url = format!("http://127.0.0.1:{port}/?key=gone-{i}&if=absent");
+                let chunks = (0..ABANDONED / (1 << 20)).map(|_| Ok::<_, std::io::Error>(vec![b'a'; 1 << 20]));
+                let body = futures_util::StreamExt::chain(futures_util::stream::iter(chunks), futures_util::stream::pending());
+                let request = client.put(url).body(reqwest::Body::wrap_stream(body)).send();
+                tokio::spawn(tokio::time::timeout(std::time::Duration::from_secs(8), request))
+            })
+            .collect::<Vec<_>>();
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+
+        // while they are there, what they hold is the node's: one more is
+        // refused, saying so
+        let (status, live) = put(client.clone(), "key=live&if=absent".into(), BIG).await;
+        assert_eq!(status, 500, "{live}\n{}", dev.output());
+        assert!(live["error"].as_str().unwrap_or_default().contains("node-wide"), "{live}");
+
+        // they hang up (their bodies never end, so neither put answers)
+        for writer in writers {
+            assert!(writer.await.unwrap().is_err(), "a put whose body never ends never answers");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+        // and what they held is given back
+        let (status, after) = put(client.clone(), "key=after&if=absent".into(), BIG).await;
+        assert_eq!((status, &after["stored"], &after["size"]), (200, &serde_json::json!(true), &serde_json::json!(BIG)), "{after}\n{}", dev.output());
+    });
+}
