@@ -48,7 +48,15 @@ export class Saver {
         await this.ctx.storage.put("count", n);
       }
     }
+    if (url.searchParams.has("nap")) {
+      // one long wait, well inside the handler budget
+      await this.ctx.storage.put("napping", true);
+      await new Promise((resolve) => setTimeout(resolve, 60000));
+      await this.ctx.storage.put("woke", true);
+      return new Response("woke");
+    }
     return Response.json({
+      napping: (await this.ctx.storage.get("napping")) ?? false,
       began: (await this.ctx.storage.get("began")) ?? false,
       done: (await this.ctx.storage.get("done")) ?? false,
       count: (await this.ctx.storage.get("count")) ?? 0,
@@ -141,4 +149,30 @@ fn a_hung_up_handler_settled_by_another_request_keeps_what_it_left() {
     assert_eq!((status, body.as_str()), (200, "let go"), "{}", dev.output());
     let seen = until(&dev, Duration::from_secs(10), |seen| seen["late"] == true);
     assert_eq!(seen["late"], true, "what it left after settling ran past the budget:\n{}", dev.output());
+}
+
+/// A node asked to stop while a hung-up handler waits on a long timer stops
+/// at once, as it would for a handler whose caller still waits: the handler
+/// runs on for its object, not past the object's own shutdown.
+#[test]
+fn a_hung_up_handler_does_not_hold_up_its_nodes_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    project(dir.path(), WORKER, &[("SAVER", "Saver")]);
+    let mut dev = Dev::start(dir.path());
+
+    let mut caller = TcpStream::connect(("127.0.0.1", dev.port)).unwrap();
+    write!(caller, "GET /?nap HTTP/1.0\r\nhost: 127.0.0.1\r\n\r\n").unwrap();
+    let napping = until(&dev, Duration::from_secs(20), |seen| seen["napping"] == true);
+    assert_eq!(napping["napping"], true, "it naps:\n{}", dev.output());
+    caller.shutdown(Shutdown::Both).unwrap();
+    drop(caller);
+    std::thread::sleep(Duration::from_millis(300));
+
+    // the nap has nearly a minute left; the stop does not wait for it
+    let took = dev.terminate(Duration::from_secs(45));
+    assert!(
+        took.is_some_and(|took| took < Duration::from_secs(10)),
+        "the node stopped in {took:?}, not within 10 s, behind a hung-up handler's timer:\n{}",
+        dev.output()
+    );
 }

@@ -154,6 +154,22 @@ impl Dev {
         self.child.try_wait().unwrap()
     }
 
+    /// Ask it to stop (SIGTERM, as systemd does), and say how long it took
+    /// to exit, or `None` if it was still running `within` later.
+    pub fn terminate(&mut self, within: Duration) -> Option<Duration> {
+        let asked = Instant::now();
+        unsafe {
+            libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM);
+        }
+        while asked.elapsed() < within {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return Some(asked.elapsed());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        None
+    }
+
     pub fn output(&self) -> String {
         self.output.lock().unwrap().clone()
     }
