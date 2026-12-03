@@ -333,7 +333,7 @@ dependencies = [
 
 [[package]]
 name = "celld"
-version = "0.6.3"
+version = "0.6.3-fc.1"
 dependencies = [
  "aes",
  "aes-gcm",
