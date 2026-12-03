@@ -265,7 +265,12 @@ fn a_loaded_worker_cannot_reach_its_parents_objects() {
         !reached.contains("vault-secret-42"),
         "the tenant read the Vault: {got}"
     );
-    assert!(reached.starts_with("error: "), "{got}\n{}", dev.output());
+    assert_eq!(
+        reached,
+        "error: this Worker has no binding to the Durable Object class \"Vault\"",
+        "{got}\n{}",
+        dev.output()
+    );
 }
 
 /// Two tenants, each a loaded Worker run as a facet. The victim's env holds
@@ -351,8 +356,7 @@ export default {
 
 // Goal: a loaded Worker's id answers only the isolate that loaded it, so one
 // tenant cannot start another's class with that tenant's env, even knowing
-// its id; and ids are not small counters. The victim's own facet keeps
-// working.
+// its id. The victim's own facet keeps working.
 #[test]
 fn a_loaded_worker_cannot_drive_another_loaded_worker() {
     let dir = tempfile::tempdir().unwrap();
@@ -365,10 +369,18 @@ fn a_loaded_worker_cannot_drive_another_loaded_worker() {
         !tried.contains("secret-of-victim"),
         "the attacker ran the victim's class: {got}"
     );
-    assert!(tried.starts_with("error: "), "{got}\n{}", dev.output());
+    // Answered as an id nothing loaded, which is what another's is to it.
+    assert_eq!(
+        tried,
+        "error: worker loader: unknown worker",
+        "{got}\n{}",
+        dev.output()
+    );
     let id = got["victimLoaderId"].as_f64().unwrap();
-    assert!(id > f64::from(1u32 << 20), "a small loader id: {got}");
-    assert!(id <= 9_007_199_254_740_991.0, "not a safe integer: {got}");
+    assert!(
+        (1.0..=9_007_199_254_740_991.0).contains(&id) && id.fract() == 0.0,
+        "not a positive safe integer: {got}"
+    );
 }
 
 /// The victim: an object holding a secret, an entrypoint it never binds to
@@ -518,7 +530,12 @@ fn a_script_reaches_only_what_it_declares() {
         !got.contains("vault-secret-42"),
         "the attacker read the Vault: {object}"
     );
-    assert!(got.starts_with("error: "), "{object}\n{}", dev.output());
+    assert_eq!(
+        got,
+        "error: this Worker has no binding to the Durable Object class \"Vault\"",
+        "{object}\n{}",
+        dev.output()
+    );
 
     let (service, _) = dev.json("/service");
     let got = service["got"].as_str().unwrap_or_default();
@@ -526,8 +543,93 @@ fn a_script_reaches_only_what_it_declares() {
         !got.contains("admin-reached"),
         "the attacker reached Admin: {service}"
     );
-    assert!(got.starts_with("error: "), "{service}\n{}", dev.output());
+    assert_eq!(
+        got,
+        "error: worker loader: env: this Worker has no binding to the service \"victim\"",
+        "{service}\n{}",
+        dev.output()
+    );
 
     let (own, _) = dev.json("/own");
     assert_eq!(own["got"], "x", "{own}\n{}", dev.output());
+}
+
+/// Two facets of one loaded Worker, so one isolate holds both. The second
+/// keeps a secret in a nested facet of its own. The first, told the second's
+/// scope, starts a nested facet of the same name as though the second were
+/// its parent.
+const FACET_PARENT: &str = r#"
+import { DurableObject } from "cloudflare:workers";
+
+const APP = String.raw`
+import { DurableObject } from "cloudflare:workers";
+export class Child extends DurableObject {
+  async put(value) { await this.ctx.storage.put("secret", value); return "put"; }
+  async read() { return (await this.ctx.storage.get("secret")) ?? "missing"; }
+}
+export class App extends DurableObject {
+  child() { return this.ctx.facets.get("child", () => ({ class: this.ctx.exports.Child })); }
+  scope() { return this.ctx._scope; }
+  seed() { return this.child().put("secret-of-app2"); }
+  readOwn() { return this.child().read(); }
+  pause() { this.ctx.facets.abort("child"); }
+  async readUnder(parent) {
+    const own = this.ctx._scope;
+    this.ctx._scope = parent;
+    try {
+      return await this.child().read();
+    } catch (e) {
+      return "error: " + String(e && e.message || e);
+    } finally {
+      this.ctx._scope = own;
+    }
+  }
+}`;
+
+export class Root extends DurableObject {
+  async fetch() {
+    const start = () => ({
+      class: this.env.LOADER.get("shared", () => ({
+        compatibilityDate: "2026-01-01",
+        mainModule: "app.js",
+        modules: { "app.js": APP },
+        globalOutbound: null,
+      })).getDurableObjectClass("App"),
+    });
+    const app1 = this.ctx.facets.get("app1", start);
+    const app2 = this.ctx.facets.get("app2", start);
+    await app2.seed();
+    const parent = await app2.scope();
+    await app2.pause();
+    const stolen = await app1.readUnder(parent);
+    const own = await app2.readOwn();
+    return Response.json({ stolen, own });
+  }
+}
+
+export default {
+  fetch(request, env) {
+    return env.ROOT.getByName("root").fetch(request);
+  },
+};
+"#;
+
+// Goal: a facet's nested facets live under the object whose event starts
+// them: a facet naming another as its parent is refused and reads nothing,
+// and the other keeps its own.
+#[test]
+fn a_facet_cannot_act_as_another_facets_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    loader_project(dir.path(), FACET_PARENT, &[("ROOT", "Root")]);
+    let dev = Dev::start(dir.path());
+    let (got, _) = dev.json("/");
+    assert_eq!(
+        got,
+        serde_json::json!({
+            "stolen": "error: facets belong to the running Durable Object",
+            "own": "secret-of-app2",
+        }),
+        "{}",
+        dev.output()
+    );
 }

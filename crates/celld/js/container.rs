@@ -47,8 +47,7 @@ fn number_arg(scope: &mut v8::PinScope, args: &v8::FunctionCallbackArguments, in
 /// with no container does: the empty scope, which no container has.
 fn own_cell(scope: &mut v8::PinScope, args: &v8::FunctionCallbackArguments) -> String {
     let named = string_arg(scope, args, 0);
-    let executing = current_cell_event(&event_context(scope)).map(|frame| frame.storage);
-    if executing.as_deref() == Some(named.as_str()) {
+    if running_cell_is(scope, &named) {
         named
     } else {
         String::new()
@@ -458,7 +457,10 @@ fn process_arg(
     args: &v8::FunctionCallbackArguments,
 ) -> Result<Arc<container::ExecProcess>, String> {
     let id = number_arg(scope, args, 0);
-    container::process(id).ok_or_else(|| "the process is closed".to_string())
+    // Another cell's process answers as a closed one.
+    container::process(id)
+        .filter(|process| running_cell_is(scope, &process.owner))
+        .ok_or_else(|| "the process is closed".to_string())
 }
 
 /// One chunk of stdout (1) or stderr (2); an empty chunk is the end.
@@ -562,5 +564,7 @@ pub(super) fn op_container_exec_drop(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let id = number_arg(scope, &args, 0);
-    container::drop_process(id);
+    if container::process(id).is_some_and(|process| running_cell_is(scope, &process.owner)) {
+        container::drop_process(id);
+    }
 }

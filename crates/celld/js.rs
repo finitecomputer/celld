@@ -2369,6 +2369,23 @@ fn granted_service(
     Ok((script, entrypoint, props))
 }
 
+/// Whether `cell` is the object the running event runs: the only scope an op
+/// may act for when it touches a cell's own resources (its container, its
+/// facets), whatever scope JavaScript passed.
+fn running_cell_is(scope: &mut v8::PinScope, cell: &str) -> bool {
+    current_cell_event(&event_context(scope)).is_some_and(|frame| frame.storage == cell)
+}
+
+/// Refuse a facet op for a parent other than the running object: its facets'
+/// storage lives under the parent, so the parent comes from the event.
+fn require_facet_parent(scope: &mut v8::PinScope, parent: &str) -> Result<(), String> {
+    if running_cell_is(scope, parent) {
+        Ok(())
+    } else {
+        Err("facets belong to the running Durable Object".to_string())
+    }
+}
+
 /// Refuse a Durable Object call whose class the calling isolate holds no
 /// namespace for. The cell scope is `<class>:<id>`.
 fn may_call_object(scope: &mut v8::PinScope, cell: &str) -> Result<(), String> {
@@ -8993,6 +9010,9 @@ fn op_facet_rpc(
     let loader = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
     let class_name = args.get(1).to_rust_string_lossy(scope);
     let parent_scope = args.get(2).to_rust_string_lossy(scope);
+    if let Err(error) = require_facet_parent(scope, &parent_scope) {
+        return loader_throw(scope, &error);
+    }
     let owner = args.get(3).to_rust_string_lossy(scope);
     let name = args.get(4).to_rust_string_lossy(scope);
     let Some(id_sc) = view_bytes(args.get(5)) else {
@@ -9075,6 +9095,9 @@ fn op_facet_fetch(
     let loader = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
     let class_name = args.get(1).to_rust_string_lossy(scope);
     let parent_scope = args.get(2).to_rust_string_lossy(scope);
+    if let Err(error) = require_facet_parent(scope, &parent_scope) {
+        return loader_throw(scope, &error);
+    }
     let owner = args.get(3).to_rust_string_lossy(scope);
     let name = args.get(4).to_rust_string_lossy(scope);
     let Some(id_sc) = view_bytes(args.get(5)) else {
@@ -9185,6 +9208,9 @@ fn op_facet_abort(
     let loader = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
     let class_name = args.get(1).to_rust_string_lossy(scope);
     let parent_scope = args.get(2).to_rust_string_lossy(scope);
+    if let Err(error) = require_facet_parent(scope, &parent_scope) {
+        return loader_throw(scope, &error);
+    }
     let owner = args.get(3).to_rust_string_lossy(scope);
     let name = args.get(4).to_rust_string_lossy(scope);
     let host = FacetHost::of(scope, loader);
@@ -9249,6 +9275,9 @@ fn op_facet_delete(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let parent_scope = args.get(0).to_rust_string_lossy(scope);
+    if let Err(error) = require_facet_parent(scope, &parent_scope) {
+        return loader_throw(scope, &error);
+    }
     let name = args.get(1).to_rust_string_lossy(scope);
     let parent = match storage::storage_identity(&parent_scope) {
         Ok(Some(parent)) => parent,
@@ -9949,6 +9978,11 @@ fn op_asset_fetch(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let script = args.get(0).to_rust_string_lossy(scope);
+    // A Worker reads only its own assets, through the binding it declares.
+    let config = isolate_config(scope);
+    if config.asset_binding.is_none() || script != config.script_name {
+        return loader_throw(scope, "assets: this Worker has no binding to those assets");
+    }
     let method = args.get(1).to_rust_string_lossy(scope);
     let url = args.get(2).to_rust_string_lossy(scope);
     let headers: Vec<(String, String)> =
