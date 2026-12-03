@@ -106,6 +106,11 @@ the bucket covers the alarm. A hibernated cell fires its alarm on its owner
 node. One node holds the waker role, and it wakes only a cell whose owner
 stopped.
 
+An object runs one copy of its alarm at a time, as on Cloudflare. A handler that
+runs long is not fired again beside itself: the alarm retries only once the
+running copy has ended, by returning, throwing, or being stopped at the handler
+budget (`CELLD_HANDLER_BUDGET_S`, default 300 seconds).
+
 ## Differences from Cloudflare
 
 - celld makes no placement, migration, or jurisdiction promise. A cell runs on
