@@ -2824,7 +2824,9 @@ impl State {
                 // (upstream #256; found and fixed in Cello, ryuzcorp/cello#323).
                 // The running copy settles the firing however it ends: an
                 // answer, a throw, the handler budget's kill, or the runtime's
-                // stop. That bounds it, and only that answer re-arms it.
+                // stop; and the shell bounds its wait for a failed firing's
+                // last turn by that budget (`fire_alarm`). Only that answer
+                // re-arms it.
                 Effect::Restore { .. } | Effect::FireAlarm { .. } => None,
                 Effect::ReadOwner { op, .. }
                 | Effect::ReadNodeLease { op, .. }

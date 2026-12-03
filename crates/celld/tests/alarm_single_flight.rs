@@ -20,7 +20,8 @@ use support::{project, Dev};
 
 /// The handler sleeps 4 s and beats a timestamp into its own key every 200 ms,
 /// so the test can see whether two copies ever ran at once. `hang` parks on a
-/// promise that never settles, so only the handler budget ends it.
+/// promise that never settles, beating all the while, so only the handler
+/// budget ends it.
 const WORKER: &str = r#"
 const SLEEP_MS = 4000;
 const BEAT_MS = 200;
@@ -46,11 +47,13 @@ export class Cell {
       await this.ctx.storage.put(`beats-${id}`, beats);
     };
     await beat();
+    // A copy beats while it runs, parked or not, so copies that ran at once
+    // overlap in their beats.
+    const timer = setInterval(() => beat().catch(() => {}), BEAT_MS);
     if (mode === "hang") {
       await new Promise(() => {});
       return;
     }
-    const timer = setInterval(() => beat().catch(() => {}), BEAT_MS);
     try {
       await new Promise((resolve) => setTimeout(resolve, SLEEP_MS));
     } finally {

@@ -1782,7 +1782,30 @@ impl RuntimeManager {
                 // final isolate turn. The event reply is itself held behind
                 // every wake-entry arm, so waiting for the drive makes that
                 // final cache authoritative before the core sees completion.
-                let final_write = drive.await.expect("cell alarm drive task panicked")?;
+                //
+                // That final turn comes once the event's leftover I/O ends.
+                // A handler that answered, and whose wake entry then failed to
+                // write, reaches here with its work done and perhaps a timer
+                // it never cleared, which the handler budget no longer bounds.
+                // The core holds the alarm firing until this returns, and no
+                // operation deadline watches a firing (logic's
+                // `arm_operation_deadlines`), so the wait gets the handler
+                // budget. Past it the leftover work is retired, as a shutdown
+                // retires it, and the final turn runs at once.
+                let mut drive = drive;
+                let joined = match crate::asyncrt::timeout(
+                    crate::engine_api::handler_budget(),
+                    &mut drive,
+                )
+                .await
+                {
+                    Ok(joined) => joined,
+                    Err(_) => {
+                        js::abort_request_for_shutdown(request_id);
+                        drive.await
+                    }
+                };
+                let final_write = joined.expect("cell alarm drive task panicked")?;
                 // The drive completed its final isolate turn before this
                 // branch. Its alarm cache is therefore authoritative even
                 // when the handler failed: `Some` is the automatic retry or
