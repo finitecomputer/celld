@@ -66,13 +66,15 @@ pub enum WsOut {
 }
 
 impl WsOut {
-    /// The bytes this frame holds while it waits to be sent.
+    /// The bytes this frame holds while it waits to be sent, its payload and a
+    /// frame's own cost, so that empty frames can't queue without bound.
     fn held_bytes(&self) -> usize {
-        match self {
+        const FRAME_BYTES: usize = 64;
+        FRAME_BYTES.saturating_add(match self {
             WsOut::Text(text) => text.len(),
             WsOut::Binary(data) => data.len(),
             WsOut::Close(_, reason) => reason.len(),
-        }
+        })
     }
 }
 

@@ -508,23 +508,34 @@ async fn local_websocket_pipe(
     // entry here: the isolate that sent it has already told the cell's own
     // handler, and telling it again would be a second `webSocketClose`.
     let mut caller_close: Option<(u16, String)> = None;
+    // fork: a pipe parked on one end (a cell busy with a message, a caller
+    // that stopped pulling) must still see either queue fill.
+    let (caller_full, cell_full) = (from_caller.watch_full(), from_cell.watch_full());
     loop {
         celld::asyncrt::select! {
             frame = from_caller.recv() => match frame {
                 Some(celld::js::WsOut::Text(text)) => {
-                    if let Err(error) = dispatch_ws_message(
+                    match unless_full(&caller_full, &cell_full, dispatch_ws_message(
                         &app, &socket, target.id, celld::js::WsIn::Text(text),
-                    ).await {
-                        tracing::warn!(%error, scope = %target.scope, "kept WebSocket message failed");
-                        break;
+                    )).await {
+                        Some(Ok(())) => {}
+                        Some(Err(error)) => {
+                            tracing::warn!(%error, scope = %target.scope, "kept WebSocket message failed");
+                            break;
+                        }
+                        None => break,
                     }
                 }
                 Some(celld::js::WsOut::Binary(bytes)) => {
-                    if let Err(error) = dispatch_ws_message(
+                    match unless_full(&caller_full, &cell_full, dispatch_ws_message(
                         &app, &socket, target.id, celld::js::WsIn::Binary(bytes),
-                    ).await {
-                        tracing::warn!(%error, scope = %target.scope, "kept WebSocket message failed");
-                        break;
+                    )).await {
+                        Some(Ok(())) => {}
+                        Some(Err(error)) => {
+                            tracing::warn!(%error, scope = %target.scope, "kept WebSocket message failed");
+                            break;
+                        }
+                        None => break,
                     }
                 }
                 Some(celld::js::WsOut::Close(code, reason)) => {
@@ -536,10 +547,12 @@ async fn local_websocket_pipe(
             },
             frame = from_cell.recv() => match frame {
                 Some(celld::js::WsOut::Text(text)) => {
-                    if pull.send(celld::js::WsPull::Text(text)).await.is_err() { break; }
+                    let sent = unless_full(&caller_full, &cell_full, pull.send(celld::js::WsPull::Text(text))).await;
+                    if !matches!(sent, Some(Ok(_))) { break; }
                 }
                 Some(celld::js::WsOut::Binary(bytes)) => {
-                    if pull.send(celld::js::WsPull::Binary(bytes)).await.is_err() { break; }
+                    let sent = unless_full(&caller_full, &cell_full, pull.send(celld::js::WsPull::Binary(bytes))).await;
+                    if !matches!(sent, Some(Ok(_))) { break; }
                 }
                 Some(celld::js::WsOut::Close(code, reason)) => {
                     let _ = pull.send_close(code, reason, true);
@@ -999,7 +1012,12 @@ where
                 // Stop the writer between frames rather than dropping it, so a
                 // frame it started reaches the socket whole.
                 let _ = stop_writer.send(());
-                let _ = write.await;
+                // fork: a writer stuck behind a peer that stopped reading never
+                // reaches the stop, so a queue that fills ends this wait too.
+                celld::asyncrt::select! {
+                    _ = &mut write => {}
+                    _ = full.wait() => {}
+                }
             }
             result = &mut write => {
                 if let Some(details) = result { close = details; }
@@ -1024,6 +1042,19 @@ where
         };
     }
     (close, writer)
+}
+
+/// fork: `work`, unless either queue fills first (`None`).
+async fn unless_full<T>(
+    one: &celld::js::WsFull,
+    other: &celld::js::WsFull,
+    work: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    celld::asyncrt::select! {
+        result = work => Some(result),
+        _ = one.wait() => None,
+        _ = other.wait() => None,
+    }
 }
 
 /// fork: the socket's answer to a message past `WS_MESSAGE_MAX_BYTES`: a close

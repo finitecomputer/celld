@@ -41,10 +41,13 @@ export class Room {
   webSocketMessage(ws, message) {
     const text = typeof message === "string" ? message : "";
     const flood = /^flood (\d+)$/.exec(text);
+    const empties = /^empties (\d+)$/.exec(text);
     const big = /^big (\d+)$/.exec(text);
     if (flood) {
       const frame = new Uint8Array(1 << 20).fill(7);
       for (let i = 0; i < Number(flood[1]); i++) ws.send(frame);
+    } else if (empties) {
+      for (let i = 0; i < Number(empties[1]); i++) ws.send("");
     } else if (big) {
       ws.send(new Uint8Array(Number(big[1]) << 20).fill(9));
     } else {
@@ -215,5 +218,13 @@ fn a_peer_that_stops_reading_ends_its_socket_with_1011() {
     let heard = closes(&dev, 2);
     let close = heard.as_array().unwrap().iter().find(|close| close["code"] == 1011);
     assert_eq!(close.map(|close| &close["clean"]), Some(&serde_json::json!(false)), "{heard}");
+    drop(client);
+
+    // Empty frames count too: a million of them fill the queue as well.
+    let mut client = Client::connect(&dev, Some(4096));
+    client.send(true, 0x1, b"flood 1").unwrap();
+    client.send(true, 0x1, b"empties 1000000").unwrap();
+    let heard = closes(&dev, 3);
+    assert_eq!(heard.as_array().unwrap().iter().filter(|close| close["code"] == 1011).count(), 2, "{heard}");
     drop(client);
 }
