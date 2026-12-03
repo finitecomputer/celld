@@ -1,16 +1,24 @@
+// Modified by Ryuz Corp (Cello): socket ids are random and answer only their owner, with single-use join tokens, adapted to this fork.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 //! The WebSocket registry: the sockets an instance holds, the frames waiting
 //! to leave, and the isolate-polled input queues. Engine-neutral; the V8 ops
 //! stay in `crate::js::websocket`, which re-exports every item at its old
 //! path.
+//!
+//! Script names a socket by its id, so ids are random and every socket has an
+//! owner the host records: the cell it belongs to (`WsMeta::scope`), or, for a
+//! Worker's socket, the request context that opened it
+//! (`WsPullEntry::owner`). The ops answer only that owner (`ws_owner`).
 use crate::asyncrt;
 use crate::engine_api::WsTarget;
+use crate::js::IoContext;
 use anyhow::Result;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::Weak;
 
 pub struct OutboundWsReq {
     pub scope: String,
@@ -63,6 +71,151 @@ pub enum WsOut {
     Text(String),
     Binary(Vec<u8>),
     Close(u16, String),
+}
+
+impl WsOut {
+    /// The bytes this frame holds while it waits to be sent, its payload and a
+    /// frame's own cost, so that empty frames can't queue without bound.
+    fn held_bytes(&self) -> usize {
+        const FRAME_BYTES: usize = 64;
+        FRAME_BYTES.saturating_add(match self {
+            WsOut::Text(text) => text.len(),
+            WsOut::Binary(data) => data.len(),
+            WsOut::Close(_, reason) => reason.len(),
+        })
+    }
+}
+
+/// fork: the most one socket's unsent frames may hold, the size of the
+/// largest message a socket takes (`WS_MESSAGE_MAX_BYTES`). A peer that stops
+/// reading would otherwise keep every frame its object sends in this
+/// process's memory. Past it the socket ends with 1011 (`WsSender::send`), as
+/// in Cello (ryuzcorp/cello#83). An empty queue always takes one frame, so a
+/// message the socket could carry is never refused for its size alone.
+pub const WS_SEND_QUEUE_MAX_BYTES: usize = 32 << 20;
+
+/// fork: the largest message a socket takes from its peer, Cloudflare's
+/// limit for a WebSocket message. Fragments are joined into one message, so
+/// without a cap a peer could send one message as large as it liked
+/// (Cello's 1916b99, ryuzcorp/cello#85).
+pub const WS_MESSAGE_MAX_BYTES: usize = 32 << 20;
+
+/// The reason a socket ends with when its peer stopped reading.
+pub const WS_SEND_QUEUE_FULL: &str = "WebSocket send queue over its 32 MiB cap";
+
+/// One socket's outbound frames: a sender for the registry and a receiver for
+/// the task that writes them, bounded by the bytes they hold
+/// (`WS_SEND_QUEUE_MAX_BYTES`).
+pub fn ws_send_queue() -> (WsSender, WsReceiver) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let queue = Arc::new(WsQueue::default());
+    (
+        WsSender {
+            tx,
+            queue: queue.clone(),
+        },
+        WsReceiver { rx, queue },
+    )
+}
+
+#[derive(Default)]
+struct WsQueue {
+    held: std::sync::atomic::AtomicUsize,
+    full: std::sync::atomic::AtomicBool,
+    filled: tokio::sync::Notify,
+}
+
+/// The registry's end of a socket's outbound frames.
+pub struct WsSender {
+    tx: tokio::sync::mpsc::UnboundedSender<WsOut>,
+    queue: Arc<WsQueue>,
+}
+
+impl WsSender {
+    /// Queue `out`, unless the frames still unsent would pass
+    /// `WS_SEND_QUEUE_MAX_BYTES`. Then the queue is full for good: the frame
+    /// and every later one are dropped, and the writing task ends the socket
+    /// with 1011 (`WsReceiver::full`).
+    fn send(&self, out: WsOut) {
+        if self.queue.full.load(Ordering::Acquire) {
+            return;
+        }
+        let bytes = out.held_bytes();
+        let held = self.queue.held.fetch_add(bytes, Ordering::AcqRel);
+        if held > 0 && held.saturating_add(bytes) > WS_SEND_QUEUE_MAX_BYTES {
+            self.queue.held.fetch_sub(bytes, Ordering::AcqRel);
+            self.queue.full.store(true, Ordering::Release);
+            self.queue.filled.notify_one();
+            tracing::warn!(held, "a WebSocket's peer stopped reading; its send queue is full");
+            return;
+        }
+        if self.tx.send(out).is_err() {
+            self.queue.held.fetch_sub(bytes, Ordering::AcqRel);
+        }
+    }
+}
+
+/// The writing task's end of a socket's outbound frames.
+pub struct WsReceiver {
+    rx: tokio::sync::mpsc::UnboundedReceiver<WsOut>,
+    queue: Arc<WsQueue>,
+}
+
+impl WsReceiver {
+    /// The next frame to write. `None` once every sender is gone, or once the
+    /// queue is full: a full queue is a socket that ends, not one that
+    /// drains.
+    pub async fn recv(&mut self) -> Option<WsOut> {
+        if self.queue.full.load(Ordering::Acquire) {
+            return None;
+        }
+        let out = self.rx.recv().await?;
+        self.queue.held.fetch_sub(out.held_bytes(), Ordering::AcqRel);
+        Some(out)
+    }
+
+    /// A frame already queued, without waiting; `None` once the queue is full.
+    pub fn try_recv(&mut self) -> Option<WsOut> {
+        if self.queue.full.load(Ordering::Acquire) {
+            return None;
+        }
+        let out = self.rx.try_recv().ok()?;
+        self.queue.held.fetch_sub(out.held_bytes(), Ordering::AcqRel);
+        Some(out)
+    }
+
+    /// Whether the queue filled (`WsSender::send`).
+    pub fn is_full(&self) -> bool {
+        self.queue.full.load(Ordering::Acquire)
+    }
+
+    /// A watch on this queue filling, held apart from the receiver, so a task
+    /// can wait on it while the receiver is lent to the writer.
+    pub fn watch_full(&self) -> WsFull {
+        WsFull {
+            queue: self.queue.clone(),
+        }
+    }
+}
+
+/// A watch on one socket's send queue filling (`WsReceiver::watch_full`).
+pub struct WsFull {
+    queue: Arc<WsQueue>,
+}
+
+impl WsFull {
+    /// Whether the queue filled.
+    pub fn is_full(&self) -> bool {
+        self.queue.full.load(Ordering::Acquire)
+    }
+
+    /// Resolves once the queue is full. Cancel-safe: a full queue stays full,
+    /// and a fill that came before the wait leaves its permit.
+    pub async fn wait(&self) {
+        while !self.queue.full.load(Ordering::Acquire) {
+            self.queue.filled.notified().await;
+        }
+    }
 }
 
 /// Outbound frames together with any positions already reserved in their sockets.
@@ -426,18 +579,29 @@ mod input_queue_private {
 /// One socket's inbound queue. Shared so an op can await it without holding
 /// the registry lock; one isolate polls a given socket serially.
 type WsPullQueue = Arc<tokio::sync::Mutex<WsPullReceiver>>;
-type WsPullRegistry = std::sync::Mutex<HashMap<u64, WsPullQueue>>;
+
+/// An isolate-polled socket's queue, with the request context that opened it:
+/// the owner of a Worker's socket, which belongs to no cell. Held weakly, so
+/// ownership never keeps a request alive; a retired request owns nothing.
+pub(crate) struct WsPullEntry {
+    pub(crate) queue: WsPullQueue,
+    owner: Weak<IoContext>,
+}
+type WsPullRegistry = std::sync::Mutex<HashMap<u64, WsPullEntry>>;
 
 /// Inbound queues for isolate-polled sockets, keyed by wsId.
 pub(crate) fn ws_pull() -> Arc<WsPullRegistry> {
     asyncrt::services().websockets().pull.clone()
 }
 
-pub fn ws_pull_register(id: u64, rx: WsPullReceiver) {
-    ws_pull()
-        .lock()
-        .unwrap()
-        .insert(id, Arc::new(tokio::sync::Mutex::new(rx)));
+pub fn ws_pull_register(id: u64, rx: WsPullReceiver, owner: Weak<IoContext>) {
+    ws_pull().lock().unwrap().insert(
+        id,
+        WsPullEntry {
+            queue: Arc::new(tokio::sync::Mutex::new(rx)),
+            owner,
+        },
+    );
 }
 
 pub fn ws_pull_unregister(id: u64) {
@@ -514,6 +678,20 @@ pub struct WsMeta {
     /// facet accepted, dialed, or bound. `None` for a socket of an ordinary
     /// cell. `scope` then names the facet.
     pub facet: Option<FacetSocket>,
+    /// How the socket has been handed to another object or request.
+    pub handoff: WsHandoff,
+}
+
+/// A socket's handover to another object or request. A socket is handed over
+/// once: its own cell returns it once, and each hop it then crosses holds a
+/// single-use token minted for the request it reaches (`ws_mint_bind_token`).
+#[derive(Default)]
+#[doc(hidden)]
+pub struct WsHandoff {
+    /// Handed over already, so its cell cannot hand it over again.
+    given: bool,
+    /// The outstanding token, and the request it was minted for.
+    token: Option<(u64, Weak<IoContext>)>,
 }
 
 /// Where the events of a facet's socket go, and what proves their output.
@@ -538,16 +716,16 @@ pub struct FacetSocket {
 #[derive(Default)]
 #[doc(hidden)]
 pub struct WsRegistry {
-    pub(crate) outputs: HashMap<u64, tokio::sync::mpsc::UnboundedSender<WsOut>>,
+    pub(crate) outputs: HashMap<u64, WsSender>,
     pub metadata: HashMap<u64, WsMeta>,
     pub(crate) worker_handoffs: HashMap<u64, WsPullSender>,
 }
 impl WsRegistry {
     #[doc(hidden)]
-    pub fn register(&mut self, id: u64, tx: tokio::sync::mpsc::UnboundedSender<WsOut>) {
+    pub fn register(&mut self, id: u64, tx: WsSender) {
         if let Some(meta) = self.metadata.get_mut(&id) {
             for pending in meta.pending.drain(..) {
-                let _ = tx.send(pending);
+                tx.send(pending);
             }
         }
         self.outputs.insert(id, tx);
@@ -562,7 +740,7 @@ impl WsRegistry {
     pub fn emit(&mut self, id: u64, out: WsOut) {
         if let Some(tx) = self.outputs.get(&id) {
             tracing::debug!(ws_id = id, "queued outbound WebSocket frame");
-            let _ = tx.send(out);
+            tx.send(out);
         } else if let Some(meta) = self.metadata.get_mut(&id) {
             tracing::debug!(ws_id = id, "buffered pre-upgrade WebSocket frame");
             meta.pending.push(out);
@@ -585,8 +763,10 @@ impl WsRegistry {
 pub(crate) struct WebSocketService {
     registry: Arc<std::sync::Mutex<WsRegistry>>,
     regular_counts: Arc<std::sync::Mutex<HashMap<String, usize>>>,
-    next_id: AtomicU64,
     auto_responses: Arc<std::sync::Mutex<HashMap<String, (String, String)>>>,
+    /// The outstanding token for each parked cross-node upgrade, and the
+    /// request it was minted for: a parked upgrade has no socket record here.
+    tunnel_tokens: Arc<TunnelTokens>,
     pull: Arc<WsPullRegistry>,
     flush: Arc<WsFlushState>,
 }
@@ -596,8 +776,8 @@ impl Default for WebSocketService {
         Self {
             registry: Arc::new(std::sync::Mutex::new(WsRegistry::default())),
             regular_counts: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            next_id: AtomicU64::new(1),
             auto_responses: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            tunnel_tokens: Arc::new(std::sync::Mutex::new(HashMap::new())),
             pull: Arc::new(std::sync::Mutex::new(HashMap::new())),
             flush: Arc::new(WsFlushState::default()),
         }
@@ -739,19 +919,186 @@ pub fn ws_register_facet_for_test(
     id: u64,
     scope: &str,
     facet: FacetSocket,
-    tx: tokio::sync::mpsc::UnboundedSender<WsOut>,
+    tx: WsSender,
 ) {
     ws_register_hibernatable_for_test(id, scope, tx);
     ws_attach_facet(id, scope, facet);
 }
 
-pub fn ws_next_id() -> u64 {
-    asyncrt::services()
-        .websockets()
-        .next_id
-        .fetch_add(1, Ordering::Relaxed)
+/// A random socket number: nonzero, and below 2^53, so it is exact as the
+/// JavaScript number it crosses as.
+#[doc(hidden)]
+pub fn random_socket_number() -> u64 {
+    loop {
+        let mut bytes = [0_u8; 8];
+        getrandom::fill(&mut bytes).expect("the OS random source is available");
+        let id = u64::from_le_bytes(bytes) & ((1 << 53) - 1);
+        if id != 0 {
+            return id;
+        }
+    }
 }
-pub fn ws_register(id: u64, tx: tokio::sync::mpsc::UnboundedSender<WsOut>) {
+
+/// A fresh socket id: random, so no script finds another's socket by counting.
+pub fn ws_next_id() -> u64 {
+    loop {
+        let id = random_socket_number();
+        if !ws_id_registered(id) {
+            return id;
+        }
+    }
+}
+
+/// Whether anything holds `id`: a cell's record, an output, a Worker handoff,
+/// or an isolate-polled queue.
+pub(crate) fn ws_id_registered(id: u64) -> bool {
+    let registered = {
+        let registry = ws_registry();
+        let registry = registry.lock().unwrap();
+        registry.outputs.contains_key(&id)
+            || registry.metadata.contains_key(&id)
+            || registry.worker_handoffs.contains_key(&id)
+    };
+    registered || ws_pull().lock().unwrap().contains_key(&id)
+}
+
+/// Each parked cross-node upgrade's outstanding token, and the request it
+/// was minted for.
+type TunnelTokens = std::sync::Mutex<HashMap<u64, (u64, Weak<IoContext>)>>;
+
+/// Who may name a socket from script.
+pub(crate) enum WsOwner {
+    /// A cell's socket: its scope, which a cell woken from hibernation still
+    /// holds.
+    Cell(String),
+    /// A Worker's socket: the request context that opened it.
+    Request(Weak<IoContext>),
+}
+
+impl WsOwner {
+    /// Whether the running event, in the cell `cell` if any and the request
+    /// context `context`, is this owner.
+    pub(crate) fn is(&self, cell: Option<&str>, context: &Arc<IoContext>) -> bool {
+        match self {
+            WsOwner::Cell(scope) => cell == Some(scope.as_str()),
+            WsOwner::Request(owner) => owner
+                .upgrade()
+                .is_some_and(|owner| Arc::ptr_eq(&owner, context)),
+        }
+    }
+}
+
+/// The owner of `id`: the cell its record names, else the request that
+/// registered its queue. `None` for an id nothing holds, which the ops answer
+/// as they answer a closed socket.
+pub(crate) fn ws_owner(id: u64) -> Option<WsOwner> {
+    let scope = ws_registry()
+        .lock()
+        .unwrap()
+        .metadata
+        .get(&id)
+        .map(|meta| meta.scope.clone())
+        .filter(|scope| !scope.is_empty());
+    if let Some(scope) = scope {
+        return Some(WsOwner::Cell(scope));
+    }
+    ws_pull()
+        .lock()
+        .unwrap()
+        .get(&id)
+        .map(|entry| WsOwner::Request(entry.owner.clone()))
+}
+
+fn ws_tunnel_tokens() -> Arc<TunnelTokens> {
+    asyncrt::services().websockets().tunnel_tokens.clone()
+}
+
+/// Let the cell `cell` hand over its own socket `target` in the response it
+/// answers with: once, and never after the socket was handed over.
+pub(crate) fn ws_hand_over_own(cell: Option<&str>, target: &WsTarget) -> bool {
+    if cell != Some(target.scope.as_str()) {
+        return false;
+    }
+    let registry = ws_registry();
+    let mut registry = registry.lock().unwrap();
+    let Some(meta) = registry
+        .metadata
+        .get_mut(&target.id)
+        .filter(|meta| meta.scope == target.scope && !meta.handoff.given)
+    else {
+        return false;
+    };
+    meta.handoff.given = true;
+    true
+}
+
+/// Mint the single-use token for the socket `target` names, as the response
+/// carrying it crosses to `receiver`'s script. One handover is outstanding at
+/// a time, so `None` while another is, and for a socket this node holds no
+/// record of: such a target can be neither joined nor returned.
+pub(crate) fn ws_mint_bind_token(target: &WsTarget, receiver: &Weak<IoContext>) -> Option<u64> {
+    let token = random_socket_number();
+    if let Some(parked) = target.tunnel {
+        let tokens = ws_tunnel_tokens();
+        let mut tokens = tokens.lock().unwrap();
+        if tokens.contains_key(&parked) {
+            return None;
+        }
+        tokens.insert(parked, (token, receiver.clone()));
+        return Some(token);
+    }
+    let registry = ws_registry();
+    let mut registry = registry.lock().unwrap();
+    let meta = registry
+        .metadata
+        .get_mut(&target.id)
+        .filter(|meta| meta.scope == target.scope && meta.handoff.token.is_none())?;
+    meta.handoff = WsHandoff {
+        given: true,
+        token: Some((token, receiver.clone())),
+    };
+    Some(token)
+}
+
+/// Spend `target`'s token for `receiver`: true only when it is the one
+/// minted for that socket and for that request.
+pub(crate) fn ws_spend_bind_token(target: &WsTarget, receiver: &Arc<IoContext>) -> bool {
+    let Some(token) = target.bind else {
+        return false;
+    };
+    let minted = |(minted, owner): &(u64, Weak<IoContext>)| {
+        *minted == token
+            && owner
+                .upgrade()
+                .is_some_and(|owner| Arc::ptr_eq(&owner, receiver))
+    };
+    if let Some(parked) = target.tunnel {
+        let tokens = ws_tunnel_tokens();
+        let mut tokens = tokens.lock().unwrap();
+        return tokens.get(&parked).is_some_and(minted) && tokens.remove(&parked).is_some();
+    }
+    let registry = ws_registry();
+    let mut registry = registry.lock().unwrap();
+    let Some(meta) = registry
+        .metadata
+        .get_mut(&target.id)
+        .filter(|meta| meta.scope == target.scope)
+    else {
+        return false;
+    };
+    if !meta.handoff.token.as_ref().is_some_and(minted) {
+        return false;
+    }
+    meta.handoff.token = None;
+    true
+}
+
+/// Drop the token of a parked upgrade that left the parking lot.
+#[doc(hidden)]
+pub fn ws_forget_tunnel(parked: u64) {
+    ws_tunnel_tokens().lock().unwrap().remove(&parked);
+}
+pub fn ws_register(id: u64, tx: WsSender) {
     ws_registry().lock().unwrap().register(id, tx);
 }
 
@@ -760,7 +1107,7 @@ pub fn ws_register(id: u64, tx: tokio::sync::mpsc::UnboundedSender<WsOut>) {
 pub(crate) fn ws_register_hibernatable_for_test(
     id: u64,
     scope: &str,
-    tx: tokio::sync::mpsc::UnboundedSender<WsOut>,
+    tx: WsSender,
 ) {
     let registry = ws_registry();
     let mut registry = registry.lock().unwrap();
@@ -775,6 +1122,7 @@ pub(crate) fn ws_register_hibernatable_for_test(
             pending: Vec::new(),
             auto_response_at: None,
             facet: None,
+            handoff: WsHandoff::default(),
         },
     );
 }
@@ -794,6 +1142,7 @@ pub fn ws_register_outbound(id: u64, scope: &str, facet: Option<FacetSocket>) {
                 pending: Vec::new(),
                 auto_response_at: None,
                 facet,
+                handoff: WsHandoff::default(),
             });
             true
         } else {

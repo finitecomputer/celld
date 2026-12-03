@@ -644,19 +644,27 @@ pub(crate) async fn rpc(
 static TUNNEL_UPGRADES: std::sync::OnceLock<
     std::sync::Mutex<HashMap<u64, hyper::upgrade::OnUpgrade>>,
 > = std::sync::OnceLock::new();
-static NEXT_TUNNEL_UPGRADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// Park `upgrade` under a random id. The id crosses a Worker's script inside a
+/// `WsTarget`, and a response that names it claims the upgrade, so it must not
+/// be one a script could guess.
 pub(crate) fn park_upgrade(upgrade: hyper::upgrade::OnUpgrade) -> u64 {
-    let id = NEXT_TUNNEL_UPGRADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    TUNNEL_UPGRADES
+    let mut parked = TUNNEL_UPGRADES
         .get_or_init(Default::default)
         .lock()
-        .unwrap()
-        .insert(id, upgrade);
+        .unwrap();
+    let id = loop {
+        let id = celld::js::random_socket_number();
+        if !parked.contains_key(&id) {
+            break id;
+        }
+    };
+    parked.insert(id, upgrade);
     id
 }
 
 fn remove_upgrade(parked: u64) -> Option<hyper::upgrade::OnUpgrade> {
+    celld::js::ws_forget_tunnel(parked);
     TUNNEL_UPGRADES
         .get_or_init(Default::default)
         .lock()
