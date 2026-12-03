@@ -21,7 +21,8 @@ use std::time::Duration;
 use support::Dev;
 
 const FETCH_BUDGET_S: u64 = 2;
-const IDLE_BUDGET_S: u64 = 2;
+/// Longer than the fetch budget, so a body bounded by the wrong one shows.
+const IDLE_BUDGET_S: u64 = 4;
 /// The streaming origin sends this many chunks, 150 ms apart: about 3.6 s,
 /// past the fetch budget, with no gap near the idle budget.
 const STREAM_CHUNKS: usize = 24;
@@ -60,15 +61,17 @@ export default {
 };
 "#;
 
-fn read_head(stream: &mut TcpStream) {
+/// The request's head, read whole.
+fn read_head(stream: &mut TcpStream) -> Vec<u8> {
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
     while !head.ends_with(b"\r\n\r\n") {
         match stream.read(&mut byte) {
             Ok(1) => head.push(byte[0]),
-            _ => return,
+            _ => break,
         }
     }
+    head
 }
 
 fn chunk(stream: &mut TcpStream, body: &[u8]) {
@@ -86,18 +89,16 @@ fn serve_origin(listener: TcpListener) {
         let Ok(mut stream) = stream else { continue };
         std::thread::spawn(move || {
             let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-            let mut peek = [0u8; 12];
-            let _ = stream.peek(&mut peek);
-            read_head(&mut stream);
+            let head = read_head(&mut stream);
             let answer = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
-            if peek.starts_with(b"GET /stream ") {
+            if head.starts_with(b"GET /stream ") {
                 let _ = stream.write_all(answer);
                 for _ in 0..STREAM_CHUNKS {
                     chunk(&mut stream, CHUNK);
                     std::thread::sleep(Duration::from_millis(150));
                 }
                 let _ = stream.write_all(b"0\r\n\r\n");
-            } else if peek.starts_with(b"GET /stall ") {
+            } else if head.starts_with(b"GET /stall ") {
                 let _ = stream.write_all(answer);
                 chunk(&mut stream, CHUNK);
                 std::thread::sleep(Duration::from_secs(20));
@@ -140,9 +141,10 @@ fn a_fetch_is_bounded_by_its_head_and_an_idle_body_not_by_a_total() {
     assert_eq!(out["bytes"], STREAM_CHUNKS * CHUNK.len(), "{out}");
     assert!(out["ms"].as_u64().unwrap() >= FETCH_BUDGET_S * 1000, "{out}");
 
-    // A body that goes silent ends at the idle bound.
+    // A body that goes silent ends at the idle bound, not the fetch budget.
     let (out, _) = dev.json("/stall");
     assert_eq!(out["ok"], false, "{out}");
     assert_eq!(out["bytes"], CHUNK.len(), "{out}");
-    assert!(around(out["idleMs"].as_u64().unwrap(), IDLE_BUDGET_S), "{out}");
+    let idle = out["idleMs"].as_u64().unwrap();
+    assert!((IDLE_BUDGET_S * 1000 - 500..=IDLE_BUDGET_S * 3000).contains(&idle), "{out}");
 }
