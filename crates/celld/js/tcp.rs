@@ -12,11 +12,12 @@
 //! WebSocket, a TCP socket never outlives the event that created it
 //! (the request context frees it at retirement), so nothing has to
 //! survive the request driver.
+//!
+//! A socket's id is random, and the socket answers only the request context
+//! that opened it: an op naming another's socket finds it closed.
 
 use super::*;
 use std::collections::HashMap;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -35,6 +36,8 @@ type WriteHalf = tokio::io::WriteHalf<Duplex>;
 struct TcpSocket {
     read: Arc<tokio::sync::Mutex<Option<ReadHalf>>>,
     write: Arc<tokio::sync::Mutex<Option<WriteHalf>>>,
+    /// The request context that opened the socket, the only one it answers.
+    owner: std::sync::Weak<IoContext>,
 }
 
 fn registry() -> &'static Mutex<HashMap<u64, TcpSocket>> {
@@ -42,9 +45,32 @@ fn registry() -> &'static Mutex<HashMap<u64, TcpSocket>> {
     SOCKETS.get_or_init(Default::default)
 }
 
+/// A fresh socket id: random, so no script finds another's socket by
+/// counting. Taken before the socket exists, so a duplicate of a live one is
+/// possible only by chance of 2^-53 per live socket, and then refused.
 fn next_id() -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+    loop {
+        let id = random_socket_number();
+        if !registry().lock().unwrap().contains_key(&id) {
+            return id;
+        }
+    }
+}
+
+/// What `pick` takes from socket `id`, when the running event's request
+/// context opened it; `None` as for a closed socket otherwise.
+fn owned<T>(id: u64, context: &Arc<IoContext>, pick: impl FnOnce(&TcpSocket) -> T) -> Option<T> {
+    registry()
+        .lock()
+        .unwrap()
+        .get(&id)
+        .filter(|socket| {
+            socket
+                .owner
+                .upgrade()
+                .is_some_and(|owner| Arc::ptr_eq(&owner, context))
+        })
+        .map(pick)
 }
 
 /// Drop one socket's registry entry, which closes the connection. The
@@ -54,13 +80,14 @@ pub(super) fn free(id: u64) {
     registry().lock().unwrap().remove(&id);
 }
 
-fn insert(id: u64, stream: Duplex) {
+fn insert(id: u64, stream: Duplex, owner: std::sync::Weak<IoContext>) {
     let (read, write) = tokio::io::split(stream);
     registry().lock().unwrap().insert(
         id,
         TcpSocket {
             read: Arc::new(tokio::sync::Mutex::new(Some(read))),
             write: Arc::new(tokio::sync::Mutex::new(Some(write))),
+            owner,
         },
     );
 }
@@ -161,8 +188,10 @@ pub(super) fn op_tcp_connect(
     // The id exists before the connection does, so the request context
     // can own the socket even if the event ends mid-connect.
     let id = next_id();
-    current_context().tcp_sockets.lock().unwrap().push(id);
+    // Owned and freed by one context: the one whose code opened it.
+    context.tcp_sockets.lock().unwrap().push(id);
     let gate = egress_gate_request(&context, celld_logic::Channel::Tcp);
+    let owner = Arc::downgrade(&context);
     let async_id = asyncrt::enqueue(async move {
         await_egress_gate(gate).await?;
         let stream = match egress.connect(&request.hostname, request.port).await {
@@ -183,7 +212,7 @@ pub(super) fn op_tcp_connect(
             let host = request.expected_host.unwrap_or(request.hostname);
             stream = handshake(stream, host).await?;
         }
-        insert(id, stream);
+        insert(id, stream, owner);
         Ok::<String, String>(
             serde_json::json!({
                 "id": id,
@@ -202,7 +231,8 @@ pub(super) fn op_tcp_read(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
-    let half = registry().lock().unwrap().get(&id).map(|s| s.read.clone());
+    let context = event_context(scope);
+    let half = owned(id, &context, |socket| socket.read.clone());
     let async_id = asyncrt::enqueue(async move {
         let half = half.ok_or("socket is closed")?;
         let mut guard = half.lock().await;
@@ -227,8 +257,9 @@ pub(super) fn op_tcp_write(
     let Some(bytes) = view_bytes(args.get(1)) else {
         return loader_throw(scope, "socket write needs bytes");
     };
-    let half = registry().lock().unwrap().get(&id).map(|s| s.write.clone());
-    let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Tcp);
+    let context = event_context(scope);
+    let half = owned(id, &context, |socket| socket.write.clone());
+    let gate = egress_gate_request(&context, celld_logic::Channel::Tcp);
     let async_id = asyncrt::enqueue(async move {
         await_egress_gate(gate).await?;
         let half = half.ok_or("socket is closed")?;
@@ -253,8 +284,9 @@ pub(super) fn op_tcp_shutdown(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
-    let half = registry().lock().unwrap().get(&id).map(|s| s.write.clone());
-    let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Tcp);
+    let context = event_context(scope);
+    let half = owned(id, &context, |socket| socket.write.clone());
+    let gate = egress_gate_request(&context, celld_logic::Channel::Tcp);
     let async_id = asyncrt::enqueue(async move {
         await_egress_gate(gate).await?;
         let half = half.ok_or("socket is closed")?;
@@ -275,7 +307,10 @@ pub(super) fn op_tcp_close(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
-    free(id);
+    let context = event_context(scope);
+    if owned(id, &context, |_| ()).is_some() {
+        free(id);
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -294,9 +329,14 @@ pub(super) fn op_tcp_starttls(
         Ok(request) => request,
         Err(error) => return loader_throw(scope, &format!("startTls(): {error}")),
     };
+    let context = event_context(scope);
+    if owned(request.id, &context, |_| ()).is_none() {
+        return loader_throw(scope, "startTls(): socket is closed");
+    }
     let new_id = next_id();
-    current_context().tcp_sockets.lock().unwrap().push(new_id);
-    let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Tcp);
+    context.tcp_sockets.lock().unwrap().push(new_id);
+    let gate = egress_gate_request(&context, celld_logic::Channel::Tcp);
+    let owner = Arc::downgrade(&context);
     let async_id = asyncrt::enqueue(async move {
         await_egress_gate(gate).await?;
         // The plaintext socket remains registered while the gate waits so the
@@ -308,7 +348,7 @@ pub(super) fn op_tcp_starttls(
         let write = socket.write.lock().await.take().ok_or("socket is closed")?;
         let stream = read.unsplit(write);
         let stream = handshake(stream, request.host).await?;
-        insert(new_id, stream);
+        insert(new_id, stream, owner);
         Ok::<String, String>(serde_json::json!({ "id": new_id }).to_string())
     });
     rv.set(promise_for(scope, async_id));

@@ -3561,7 +3561,7 @@ impl InFlight {
                 // throw is, so it carries the same positions.
                 let read = self.gate_positions().and_then(|positions| {
                     let (write_position, observed_position) = positions;
-                    read_response(tc, value)
+                    read_response(tc, value, self.scope.as_deref(), &self.context)
                         .map(|mut response| {
                             response.write_position = write_position;
                             response.observed_position = observed_position;
@@ -7686,11 +7686,13 @@ fn op_svc_call_impl(
         reply: tx,
     };
     let stream_service = http_stream_service();
+    // A socket in the reply is handed to this request alone (`ws_mint_bind_token`).
+    let receiver = Arc::downgrade(&event_context(scope));
     let id = asyncrt::enqueue(async move {
         let mut cancel_guard = cancel_guard;
         gated_channel_send(gate, &SVC_CALL_TX, request, "no service binding channel").await?;
         let result = match rx.await {
-            Ok(Ok(response)) => encode_http_response(response, true, &stream_service),
+            Ok(Ok(response)) => encode_http_response(response, Some(&receiver), &stream_service),
             Ok(Err(error)) => Err(format!("{error}")),
             Err(error) => Err(format!("service dropped: {error}")),
         };
@@ -8324,7 +8326,7 @@ fn op_loader_fetch(
         // context. That context owns an unread body tail through its
         // waitUntil work.
         body_guard.disarm();
-        encode_http_response(response, false, &stream_service)
+        encode_http_response(response, None, &stream_service)
     });
     let response = promise_for(scope, async_id);
     if let Some(request_id) = cancel_id {
@@ -8968,6 +8970,8 @@ fn op_facet_fetch(
     let host = FacetHost::of(loader);
     let trace = current_trace_context(scope);
     let stream_service = http_stream_service();
+    // A socket in the reply is handed to this request alone (`ws_mint_bind_token`).
+    let receiver = Arc::downgrade(&event_context(scope));
     let async_id = asyncrt::enqueue(async move {
         let facet = prepare_facet(
             host?,
@@ -9013,7 +9017,7 @@ fn op_facet_fetch(
                 };
                 facet.gate_response(socket).await?;
                 facet.attach_websocket(&response);
-                encode_http_response(response, true, &stream_service)
+                encode_http_response(response, Some(&receiver), &stream_service)
             }
             Ok(Err(error)) => Err(format!("{error}")),
             Err(_) => match driving.await {
@@ -9253,10 +9257,12 @@ fn op_do_call_impl(
         parent: current_trace_context(scope),
     };
     let stream_service = http_stream_service();
+    // A socket in the reply is handed to this request alone (`ws_mint_bind_token`).
+    let receiver = Arc::downgrade(&event_context(scope));
     let id = asyncrt::enqueue(async move {
         gated_channel_send(gate, &DO_CALL_TX, request, "no proxy channel").await?;
         let result = match rx.await {
-            Ok(Ok(response)) => encode_http_response(response, true, &stream_service),
+            Ok(Ok(response)) => encode_http_response(response, Some(&receiver), &stream_service),
             Ok(Err(e)) => Err(format!("{e}")),
             Err(e) => Err(format!("proxy dropped: {e}")),
         };
@@ -9565,11 +9571,15 @@ fn op_fetch(
             reply: tx,
         };
         let stream_service = http_stream_service();
+        // A socket in the reply is handed to this request alone (`ws_mint_bind_token`).
+        let receiver = Arc::downgrade(&event_context(scope));
         let id = asyncrt::enqueue(async move {
             let mut cancel_guard = cancel_guard;
             gated_channel_send(gate, &SVC_CALL_TX, request, "no service binding channel").await?;
             let result = match rx.await {
-                Ok(Ok(response)) => encode_http_response(response, true, &stream_service),
+                Ok(Ok(response)) => {
+                    encode_http_response(response, Some(&receiver), &stream_service)
+                }
                 Ok(Err(error)) => Err(format!("{error}")),
                 Err(error) => Err(format!("globalOutbound Fetcher dropped: {error}")),
             };
@@ -9823,7 +9833,7 @@ fn op_asset_fetch(
             return Err("no asset resolver channel".to_string());
         }
         match rx.await {
-            Ok(Ok(response)) => encode_http_response(response, false, &stream_service),
+            Ok(Ok(response)) => encode_http_response(response, None, &stream_service),
             Ok(Err(error)) => Err(format!("asset fetch: {error}")),
             Err(error) => Err(format!("asset resolver dropped: {error}")),
         }
@@ -13098,7 +13108,15 @@ fn make_request<'s>(
         .ok_or_else(|| anyhow!("makeRequest threw"))
 }
 
-fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>) -> Result<HttpResponse> {
+/// Read a handler's response. `cell` and `responder` name who answers (the
+/// cell, if any, and the request context), against which the socket the
+/// response hands over is checked.
+fn read_response(
+    scope: &mut v8::PinScope,
+    ret: v8::Local<v8::Value>,
+    cell: Option<&str>,
+    responder: &Arc<IoContext>,
+) -> Result<HttpResponse> {
     let f = internal_function(scope, "__readResponse")?;
     let recv = v8::undefined(scope).into();
     let out = f
@@ -13162,7 +13180,14 @@ fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>) -> Result<
         .get(scope, wk.into())
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_else(|| "null".into());
-    let ws = serde_json::from_str(&ws_json).ok();
+    let ws: Option<WsTarget> = serde_json::from_str(&ws_json).ok();
+    if let Some(target) = &ws {
+        if !websocket::ws_response_target_allowed(cell, responder, target) {
+            return Err(anyhow!(
+                "the response's WebSocket is not the responder's to hand over"
+            ));
+        }
+    }
     let worker_id = out
         .get(scope, worker_wk.into())
         .and_then(|value| value.integer_value(scope))
@@ -13172,7 +13197,7 @@ fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>) -> Result<
         None
     } else {
         Some(
-            websocket::transfer_worker_websocket_handoff(worker_id)
+            websocket::transfer_worker_websocket_handoff(responder, worker_id)
                 .ok_or_else(|| anyhow!("Worker WebSocket {worker_id} has no frame handoff"))?,
         )
     };

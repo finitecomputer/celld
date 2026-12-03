@@ -1275,6 +1275,7 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                                 id: 0,
                                 scope: scope.clone(),
                                 tunnel: Some(parked),
+                                bind: None,
                             })),
                             stream: None,
                             write_position: None,
