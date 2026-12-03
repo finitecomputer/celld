@@ -1910,10 +1910,21 @@ enum WorkerOrigin {
 
 /// fork: `CELLD_DYNAMIC_LOCKDOWN=1` takes from loaded workers the powers a
 /// tenant does not need and the host cannot meter: code generation from
-/// strings and `Atomics.wait` (docs/hardening.md, H3 in fragment-next).
+/// strings or wasm bytes, and `Atomics.wait` (docs/hardening.md, H3 in
+/// fragment-next).
 fn dynamic_lockdown() -> bool {
     static LOCKDOWN: OnceLock<bool> = OnceLock::new();
     *LOCKDOWN.get_or_init(|| std::env::var("CELLD_DYNAMIC_LOCKDOWN").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// fork: V8 asks this before it compiles wasm in a locked-down loaded
+/// worker's isolate, and the answer is no, as workerd answers a Dynamic
+/// Worker.
+unsafe extern "C" fn refuse_wasm_code_generation(
+    _context: v8::Local<v8::Context>,
+    _source: v8::Local<v8::String>,
+) -> bool {
+    false
 }
 
 type ResourceLimits = crate::WorkerInvocationLimits;
@@ -6170,10 +6181,14 @@ impl Worker {
             module
                 .instantiate_module(scope, resolve_external)
                 .ok_or_else(|| anyhow!("instantiate: {}", exc!(scope)))?;
-            // fork: nor compile code from strings (`eval`, `new Function`):
-            // it runs what it was loaded with. Set before its first line runs.
+            // fork: nor compile code from strings (`eval`, `new Function`),
+            // nor wasm from bytes (`WebAssembly.compile`, `new
+            // WebAssembly.Module`): it runs what it was loaded with. Set
+            // before its first line runs, and after its declared wasm modules
+            // compiled above.
             if config.origin == WorkerOrigin::Dynamic && dynamic_lockdown() {
                 context.set_allow_generation_from_strings(false);
+                scope.set_allow_wasm_code_generation_callback(refuse_wasm_code_generation);
             }
             let ev = match module.evaluate(scope) {
                 Some(value) => value,
