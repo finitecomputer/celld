@@ -171,6 +171,11 @@ The `tail` and `email` handlers are unavailable.
   If the owner connection fails between frames before a Close, the ingress sends
   code 1012. If a frame is incomplete, the ingress closes the transport instead.
 - `acceptWebSocket()` throws above 90 percent of the V8 heap limit.
+- A message a socket receives is at most 32 MiB, fragments joined, as on
+  Cloudflare. A larger one ends the socket with code 1009.
+- A socket holds at most 32 MiB of frames its peer has not read yet; one frame
+  of any size always fits in an empty queue. Past that, the socket ends with
+  code 1011 and the frames are dropped.
 - A response with a WebSocket to a request without `Upgrade: websocket` fails,
   as in workerd. A Durable Object's `stub.fetch()` call then rejects, and an
   HTTP client receives status 500. The server end of the socket receives a close

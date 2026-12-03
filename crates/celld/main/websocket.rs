@@ -496,8 +496,8 @@ async fn local_websocket_pipe(
     // fetch handler still runs, and the caller can send the moment it
     // accepts.
     let socket = SocketRoute::of(&target);
-    let (caller_tx, mut from_caller) = mpsc::unbounded_channel();
-    let (cell_tx, mut from_cell) = mpsc::unbounded_channel();
+    let (caller_tx, mut from_caller) = celld::js::ws_send_queue();
+    let (cell_tx, mut from_cell) = celld::js::ws_send_queue();
     celld::js::ws_register(id, caller_tx);
     celld::js::ws_register(target.id, cell_tx);
     let _ = reply.send(Ok(celld::js::OutboundWsOpen {
@@ -548,6 +548,13 @@ async fn local_websocket_pipe(
                 None => break,
             },
         }
+    }
+    // fork: an end whose frames piled up past `WS_SEND_QUEUE_MAX_BYTES` ends
+    // the pipe, and both ends hear it as the 1011 a client socket gets.
+    if from_caller.is_full() || from_cell.is_full() {
+        let reason = celld::js::WS_SEND_QUEUE_FULL.to_string();
+        let _ = dispatch_ws_closed(&app, &socket, target.id, 1011, reason.clone(), false).await;
+        let _ = pull.send_close(1011, reason, false);
     }
     if let Some((code, reason)) = caller_close {
         let _ = dispatch_ws_closed(&app, &socket, target.id, code, reason.clone(), true).await;
@@ -711,7 +718,7 @@ pub(crate) async fn outbound_websocket_task(
         return Ok(());
     }
 
-    let (outbound, mut outputs) = mpsc::unbounded_channel();
+    let (outbound, mut outputs) = celld::js::ws_send_queue();
     sink.register(id);
     celld::js::ws_register(id, outbound);
     if let Err(error) = sink
@@ -853,8 +860,8 @@ async fn echo_websocket_close<S>(
 /// The returned writer is still live, so the caller can write the close frames
 /// that follow.
 async fn pump_cell_socket<S, F, Fut>(
-    socket: fastwebsockets::WebSocket<S>,
-    outputs: &mut mpsc::UnboundedReceiver<celld::js::WsOut>,
+    mut socket: fastwebsockets::WebSocket<S>,
+    outputs: &mut celld::js::WsReceiver,
     outbound_close_is_clean: bool,
     mut inbound: F,
 ) -> (PumpClose, SocketWriter<S>)
@@ -863,11 +870,14 @@ where
     F: FnMut(celld::js::WsIn) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<()>>,
 {
-    use fastwebsockets::{FragmentCollectorRead, Frame as WsFrame, OpCode, Payload};
+    use fastwebsockets::{Frame as WsFrame, OpCode, Payload, WebSocketError};
 
-    let (reader, writer) = socket.split(tokio::io::split);
-    let mut reader = FragmentCollectorRead::new(reader);
+    // fork: no frame past the largest message (the library refuses a frame
+    // whose length reaches its limit, so the limit is one past it).
+    socket.set_max_message_size(celld::js::WS_MESSAGE_MAX_BYTES + 1);
+    let (mut reader, writer) = socket.split(tokio::io::split);
     let writer: SocketWriter<S> = std::sync::Arc::new(tokio::sync::Mutex::new(writer));
+    let full = outputs.watch_full();
 
     let mut close = PumpClose {
         state: (1006, String::new(), false),
@@ -891,31 +901,65 @@ where
             async move { writer.lock().await.write_frame(reply).await }
         };
 
+        // fork: fragments are joined here, into a message of at most
+        // `WS_MESSAGE_MAX_BYTES` (ryuzcorp/cello#85): fastwebsockets' own
+        // collector joins them with no total, so one message could take as
+        // much memory as a peer cared to send. Past the cap the socket ends
+        // with 1009 (`too_big`). Otherwise this joins as the collector did: a
+        // data frame inside a fragmented message ends the socket, and a
+        // fragmented text message that is not UTF-8 does too.
         let read = async {
+            let mut fragmented: Option<(OpCode, Vec<u8>)> = None;
             loop {
-                let Ok(frame) = reader.read_frame(&mut obligated).await else {
-                    return None;
+                let frame = match reader.read_frame(&mut obligated).await {
+                    Ok(frame) => frame,
+                    Err(WebSocketError::FrameTooLarge) => return Some(too_big(&writer).await),
+                    Err(_) => return None,
                 };
-                let delivered = match frame.opcode {
-                    OpCode::Text => {
-                        inbound(celld::js::WsIn::Text(
-                            String::from_utf8_lossy(&frame.payload).into_owned(),
-                        ))
-                        .await
+                let message = match (frame.opcode, fragmented.as_mut()) {
+                    (OpCode::Text | OpCode::Binary, Some(_)) => return None,
+                    (OpCode::Text, None) if frame.fin => celld::js::WsIn::Text(
+                        String::from_utf8_lossy(&frame.payload).into_owned(),
+                    ),
+                    (OpCode::Binary, None) if frame.fin => {
+                        celld::js::WsIn::Binary(frame.payload.to_vec())
                     }
-                    OpCode::Binary => {
-                        inbound(celld::js::WsIn::Binary(frame.payload.to_vec())).await
+                    (OpCode::Text | OpCode::Binary, None) => {
+                        fragmented = Some((frame.opcode, frame.payload.to_vec()));
+                        continue;
                     }
-                    OpCode::Close => {
+                    (OpCode::Continuation, None) => return None,
+                    (OpCode::Continuation, Some((_, joined))) => {
+                        if joined.len().saturating_add(frame.payload.len())
+                            > celld::js::WS_MESSAGE_MAX_BYTES
+                        {
+                            let close = too_big(&writer).await;
+                            linger(&mut reader, &mut obligated).await;
+                            return Some(close);
+                        }
+                        joined.extend_from_slice(&frame.payload);
+                        if !frame.fin {
+                            continue;
+                        }
+                        match fragmented.take() {
+                            Some((OpCode::Text, joined)) => match String::from_utf8(joined) {
+                                Ok(text) => celld::js::WsIn::Text(text),
+                                Err(_) => return None,
+                            },
+                            Some((_, joined)) => celld::js::WsIn::Binary(joined),
+                            None => unreachable!("matched a fragmented message"),
+                        }
+                    }
+                    (OpCode::Close, _) => {
                         let (code, reason) = websocket_close_details(&frame.payload);
                         return Some(PumpClose {
                             state: (code, reason, true),
                             initiator: CloseInitiator::Peer,
                         });
                     }
-                    _ => Ok(()),
+                    _ => continue,
                 };
-                if delivered.is_err() {
+                if inbound(message).await.is_err() {
                     return None;
                 }
             }
@@ -962,9 +1006,68 @@ where
                 // The read is dropped here. That is safe only because the pump
                 // is over and the socket is never read again.
             }
+            _ = full.wait() => {
+                // fork: the writer may be stuck behind a peer that stopped
+                // reading, so it is dropped rather than stopped: the socket
+                // ends here, and no close frame is written to a peer that
+                // reads nothing.
+            }
         }
     }
+    // fork: a send queue that filled (`WS_SEND_QUEUE_MAX_BYTES`) ends the
+    // socket with 1011, whichever branch saw it first: the writer ends too
+    // once its queue is full.
+    if full.is_full() {
+        close = PumpClose {
+            state: (1011, celld::js::WS_SEND_QUEUE_FULL.to_string(), false),
+            initiator: CloseInitiator::Transport,
+        };
+    }
     (close, writer)
+}
+
+/// fork: the socket's answer to a message past `WS_MESSAGE_MAX_BYTES`: a close
+/// frame with 1009, as workerd sends, written within a second so a peer that
+/// stopped reading cannot hold the pump.
+async fn too_big<S>(writer: &SocketWriter<S>) -> PumpClose
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    let reason = "WebSocket message over its 32 MiB cap";
+    let close = celld::js::WsOut::Close(1009, reason.to_string());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), write_ws_out(writer, close)).await;
+    PumpClose {
+        state: (1009, reason.to_string(), false),
+        initiator: CloseInitiator::Transport,
+    }
+}
+
+/// fork: after a close for a message too large, read and discard what the
+/// peer is still sending, for at most a second and `LINGER_MAX_BYTES`, so the
+/// close frame reaches it. Dropping a socket with unread bytes sends a reset,
+/// and a peer that gets a reset may lose the close frame before it reads it
+/// (Cello's 2e637dd).
+async fn linger<S, R, E>(
+    reader: &mut fastwebsockets::WebSocketRead<S>,
+    obligated: &mut impl FnMut(fastwebsockets::Frame<'_>) -> R,
+) where
+    S: tokio::io::AsyncRead + Unpin,
+    E: Into<Box<dyn std::error::Error + Send + Sync + 'static>>,
+    R: std::future::Future<Output = Result<(), E>>,
+{
+    const LINGER_MAX_BYTES: usize = 4 << 20;
+    let drain = async {
+        let mut read = 0usize;
+        while read < LINGER_MAX_BYTES {
+            match reader.read_frame(obligated).await {
+                Ok(frame) if frame.opcode != fastwebsockets::OpCode::Close => {
+                    read = read.saturating_add(frame.payload.len());
+                }
+                _ => return,
+            }
+        }
+    };
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), drain).await;
 }
 
 /// Carry a client socket into the top-level Worker request that returned it.
@@ -982,7 +1085,7 @@ async fn worker_websocket_task<S>(
     socket.set_auto_close(false);
     let id = worker.id();
     let inbound = worker.inbound();
-    let (outbound, mut outputs) = mpsc::unbounded_channel();
+    let (outbound, mut outputs) = celld::js::ws_send_queue();
     celld::js::ws_register(id, outbound);
     let (close, writer) = pump_cell_socket(socket, &mut outputs, true, move |data| {
         let inbound = inbound.clone();
@@ -1011,7 +1114,7 @@ pub(super) async fn websocket_task<S>(
 {
     socket.set_auto_close(false);
     let route = SocketRoute::of(&target);
-    let (outbound, mut outputs) = mpsc::unbounded_channel();
+    let (outbound, mut outputs) = celld::js::ws_send_queue();
     celld::js::ws_register(target.id, outbound);
     // A close the cell sends does not become the close state here: the echo
     // below decides what the peer observes, so the pump must not claim the
@@ -1079,7 +1182,7 @@ pub(super) async fn websocket_task<S>(
         }
     }
     let mut handler_sent_close = false;
-    while let Ok(output) = outputs.try_recv() {
+    while let Some(output) = outputs.try_recv() {
         handler_sent_close |= matches!(output, celld::js::WsOut::Close(_, _));
         if !write_ws_out(&writer, output).await {
             break;
