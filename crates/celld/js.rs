@@ -2373,7 +2373,11 @@ fn granted_service(
 /// may act for when it touches a cell's own resources (its container, its
 /// facets), whatever scope JavaScript passed.
 fn running_cell_is(scope: &mut v8::PinScope, cell: &str) -> bool {
-    current_cell_event(&event_context(scope)).is_some_and(|frame| frame.storage == cell)
+    // A promise reaction whose own event has retired has no cell to act for:
+    // `event_context` would lend it the event driving this turn, which can be
+    // another cell's, so it is refused (`reaction_or_current_context`).
+    reaction_or_current_context(scope)
+        .is_some_and(|context| current_cell_event(&context).is_some_and(|frame| frame.storage == cell))
 }
 
 /// Refuse a facet op for a parent other than the running object: its facets'
