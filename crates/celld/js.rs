@@ -1,4 +1,5 @@
 // Modified by Ryuz Corp (Cello): an outbound fetch is bounded by its response head and an idle body, not a total deadline (cello d0e4168), adapted to this fork.
+// Modified by Ryuz Corp (Cello): loaded Workers answer only the isolate that loaded them, adapted to this fork.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 // The raw V8 adapter and its child modules remain outside the Actor execution
@@ -2286,6 +2287,131 @@ impl WorkerConfig {
     pub fn with_stand_ins(mut self, stand_ins: Vec<(String, StandIn)>) -> Self {
         self.stand_ins = stand_ins;
         self
+    }
+
+    /// Whether this Worker may name `script`'s `entrypoint` as a service,
+    /// with `props`: its own script (`ctx.exports`, any entrypoint and
+    /// props), or a `services` binding it declares (no props). A loaded
+    /// Worker names no service by script: it calls the routes its parent
+    /// granted, by index (`granted_service`).
+    fn may_name_service(
+        &self,
+        script: &str,
+        entrypoint: Option<&str>,
+        props: &[u8],
+    ) -> Result<(), String> {
+        if self.origin == WorkerOrigin::Deployment {
+            if script == self.script_name {
+                return Ok(());
+            }
+            // A binding without an entrypoint reaches the default export,
+            // which an RPC call names as "default".
+            fn named(name: Option<&str>) -> Option<&str> {
+                name.filter(|name| *name != "default")
+            }
+            let declared = self.services.iter().any(|(_, target, declared)| {
+                target == script && named(declared.as_deref()) == named(entrypoint)
+            });
+            if declared && props.is_empty() {
+                return Ok(());
+            }
+        }
+        Err(format!(
+            "this Worker has no binding to the service {script:?}"
+        ))
+    }
+
+    /// Whether this Worker may address an object of `class`: one of its own
+    /// classes, or one a binding names in another script (`script_name`).
+    /// These are the classes it holds a namespace key for. A loaded Worker
+    /// holds none, and nothing hands it a stub it could call.
+    fn may_address_class(&self, class: &str) -> bool {
+        self.origin == WorkerOrigin::Deployment
+            && (self.do_classes.iter().any(|own| own == class)
+                || self
+                    .cross_script_classes
+                    .iter()
+                    .any(|(bound, _)| bound == class))
+    }
+}
+
+/// The host's record of who the running JavaScript is: the `WorkerConfig` its
+/// isolate was built from, with its origin, bindings and loader env. An op
+/// decides what a call may reach from this record and the executing event,
+/// never from an argument alone: an argument only chooses among what the
+/// record grants.
+fn isolate_config(scope: &mut v8::PinScope) -> Arc<WorkerConfig> {
+    scope
+        .get_slot::<Arc<WorkerConfig>>()
+        .expect("a Worker isolate carries its config")
+        .clone()
+}
+
+/// The service a call from this isolate reaches: (script, entrypoint, props).
+///
+/// A loaded Worker names one of the routes its parent granted, by index, and
+/// the script, entrypoint and props are the host's copy of that route: no
+/// JavaScript in the loaded isolate can change what the call reaches or the
+/// `ctx.props` its target reads. A deployment's script names its service,
+/// which must be its own or one it declares (`may_name_service`).
+fn granted_service(
+    scope: &mut v8::PinScope,
+    target: v8::Local<v8::Value>,
+    entrypoint: Option<String>,
+    props: Vec<u8>,
+) -> Result<(String, Option<String>, Vec<u8>), String> {
+    let config = isolate_config(scope);
+    if config.origin == WorkerOrigin::Dynamic {
+        let index = target
+            .is_number()
+            .then(|| target.number_value(scope))
+            .flatten()
+            .filter(|index| index.fract() == 0.0 && *index >= 0.0);
+        let route = index
+            .and_then(|index| config.loader_env.as_ref()?.routes.get(index as usize))
+            .ok_or_else(|| "this Worker was granted no such service".to_string())?;
+        return Ok((
+            route.script.clone(),
+            route.entrypoint.clone(),
+            route.props.clone(),
+        ));
+    }
+    let script = target.to_rust_string_lossy(scope);
+    config.may_name_service(&script, entrypoint.as_deref(), &props)?;
+    Ok((script, entrypoint, props))
+}
+
+/// Whether `cell` is the object the running event runs: the only scope an op
+/// may act for when it touches a cell's own resources (its container, its
+/// facets), whatever scope JavaScript passed.
+fn running_cell_is(scope: &mut v8::PinScope, cell: &str) -> bool {
+    // A promise reaction whose own event has retired has no cell to act for:
+    // `event_context` would lend it the event driving this turn, which can be
+    // another cell's, so it is refused (`reaction_or_current_context`).
+    reaction_or_current_context(scope)
+        .is_some_and(|context| current_cell_event(&context).is_some_and(|frame| frame.storage == cell))
+}
+
+/// Refuse a facet op for a parent other than the running object: its facets'
+/// storage lives under the parent, so the parent comes from the event.
+fn require_facet_parent(scope: &mut v8::PinScope, parent: &str) -> Result<(), String> {
+    if running_cell_is(scope, parent) {
+        Ok(())
+    } else {
+        Err("facets belong to the running Durable Object".to_string())
+    }
+}
+
+/// Refuse a Durable Object call whose class the calling isolate holds no
+/// namespace for. The cell scope is `<class>:<id>`.
+fn may_call_object(scope: &mut v8::PinScope, cell: &str) -> Result<(), String> {
+    let class = cell.split_once(':').map_or(cell, |(class, _)| class);
+    if isolate_config(scope).may_address_class(class) {
+        Ok(())
+    } else {
+        Err(format!(
+            "this Worker has no binding to the Durable Object class {class:?}"
+        ))
     }
 }
 
@@ -6143,6 +6269,8 @@ impl Worker {
         isolate.set_slot(Arc::new(ModuleRegistry::default()));
         isolate.set_slot(loader_owner.clone());
         isolate.set_slot(crate::generation::GenerationTag(config.generation));
+        // The host's record of who this isolate is (`isolate_config`).
+        isolate.set_slot(config.clone());
         // Retains the config so `/bundle` can project it later. Nothing is
         // walked or copied here: a worker that never reads its own bundle pays
         // only this `Arc` clone.
@@ -7538,7 +7666,8 @@ fn op_queue_policy(
 /// `{status, body, headers}` string the harness turns back into a Response.
 /// `__svc_rpc(script, entrypoint, pathJson, argsSc, propsSc)` ->
 /// Promise<Uint8Array>; arguments, props, and the result are structured-clone
-/// bytes.
+/// bytes. A loaded Worker passes its route's index as `script`, and the
+/// host's route supplies script, entrypoint and props (`granted_service`).
 /// The application generation the calling isolate was built for, from the
 /// slot `load_config` installs. Zero for an isolate built outside any
 /// generation, which the runtime resolves as the current one.
@@ -7558,8 +7687,14 @@ fn op_svc_rpc(
     if let Err(error) = context.charge_subrequest() {
         return loader_throw(scope, &error);
     }
-    let script = args.get(0).to_rust_string_lossy(scope);
     let entrypoint = args.get(1).to_rust_string_lossy(scope);
+    let props = view_bytes(args.get(4)).unwrap_or_default();
+    let (script, entrypoint, props) =
+        match granted_service(scope, args.get(0), Some(entrypoint), props) {
+            Ok(service) => service,
+            Err(error) => return loader_throw(scope, &error),
+        };
+    let entrypoint = entrypoint.unwrap_or_else(|| "default".to_string());
     let path = match serde_json::from_str(&args.get(2).to_rust_string_lossy(scope)) {
         Ok(path) => path,
         Err(error) => return loader_throw(scope, &format!("service RPC path is invalid: {error}")),
@@ -7573,7 +7708,6 @@ fn op_svc_rpc(
             args: view_bytes(call_args).unwrap_or_default(),
         }
     };
-    let props = view_bytes(args.get(4)).unwrap_or_default();
     let (tx, rx) = tokio::sync::oneshot::channel();
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Service);
     let request = SvcRpcReq {
@@ -7596,7 +7730,8 @@ fn op_svc_rpc(
 }
 
 /// `__svc_call(script, url, method, body, headersJson, streamId, entrypoint,
-/// propsSc)` -> Promise<json>.
+/// propsSc)` -> Promise<json>. `script` is a loaded Worker's route index, as
+/// for `__svc_rpc`.
 /// The service-binding equivalent of `__do_call`: no scope to resolve and no
 /// cancellation token, just a handoff to the target script's pool.
 fn op_svc_call(
@@ -7624,18 +7759,19 @@ fn op_svc_call_impl(
     if let Err(error) = event_context(scope).charge_subrequest() {
         return loader_throw(scope, &error);
     }
-    let script = args.get(0).to_rust_string_lossy(scope);
     let url = args.get(1).to_rust_string_lossy(scope);
     let method = args.get(2).to_rust_string_lossy(scope);
     let stream_arg = args.get(5);
     let entrypoint_arg = args.get(6);
-    let props = view_bytes(args.get(7)).unwrap_or_default();
     let entrypoint = entrypoint_arg
         .is_string()
-        .then(|| crate::WorkerFetchEntrypoint {
-            name: entrypoint_arg.to_rust_string_lossy(scope),
-            props,
-        });
+        .then(|| entrypoint_arg.to_rust_string_lossy(scope));
+    let props = view_bytes(args.get(7)).unwrap_or_default();
+    let (script, entrypoint, props) = match granted_service(scope, args.get(0), entrypoint, props) {
+        Ok(service) => service,
+        Err(error) => return loader_throw(scope, &error),
+    };
+    let entrypoint = entrypoint.map(|name| crate::WorkerFetchEntrypoint { name, props });
     let body = if stream_arg.is_number() {
         RequestBody::Stream(stream_arg.number_value(scope).unwrap_or(0.0) as u64)
     } else {
@@ -7809,12 +7945,42 @@ pub struct LoaderEntry {
 
 type LoaderRegistry = HashMap<u64, LoaderEntry>;
 static LOADER_REGISTRY: OnceLock<std::sync::Mutex<LoaderRegistry>> = OnceLock::new();
-static LOADER_NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static LOADER_NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
 
 #[doc(hidden)]
 pub fn loader_registry() -> &'static std::sync::Mutex<LoaderRegistry> {
     LOADER_REGISTRY.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// A fresh loaded Worker id: random, so no code finds another isolate's
+/// loaded Worker by counting; nonzero (zero is `OWN_SCRIPT_LOADER`); and
+/// below 2^53, so it is exact as a JavaScript number.
+fn fresh_loader_id(registry: &LoaderRegistry) -> Result<u64, String> {
+    loop {
+        let mut bytes = [0_u8; 8];
+        getrandom::fill(&mut bytes)
+            .map_err(|_| "worker loader: secure random generation failed".to_string())?;
+        let id = u64::from_le_bytes(bytes) & ((1 << 53) - 1);
+        if id != OWN_SCRIPT_LOADER && !registry.contains_key(&id) {
+            return Ok(id);
+        }
+    }
+}
+
+/// The load state of loaded Worker `id`, only for the isolate that loaded
+/// it; an id another isolate loaded answers as an unknown one. Cells of one
+/// script share an isolate and its JavaScript, so the isolate is the owner.
+fn owned_loader_state(
+    scope: &mut v8::PinScope,
+    id: u64,
+) -> Option<tokio::sync::watch::Receiver<LoaderState>> {
+    let owner = scope.get_slot::<LoaderOwner>()?.clone();
+    loader_registry()
+        .lock()
+        .unwrap()
+        .get(&id)
+        .filter(|entry| entry.owner == owner)
+        .map(|entry| entry.state.clone())
 }
 
 /// Remove the registry references for every child of `owner`. The caller
@@ -7863,7 +8029,7 @@ fn admit_loaded_worker(
         ));
     }
 
-    let id = LOADER_NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let id = fresh_loader_id(&registry)?;
     registry.insert(id, LoaderEntry { owner, state });
     Ok(id)
 }
@@ -7908,6 +8074,14 @@ fn op_loader_load(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
+    let caller = isolate_config(scope);
+    // A Worker Loader binding is a deployment's; a loaded Worker has none.
+    if caller.origin == WorkerOrigin::Dynamic {
+        return loader_throw(
+            scope,
+            "worker loader: this Worker has no Worker Loader binding",
+        );
+    }
     let generation = current_generation(scope);
     let code_json = args.get(0).to_rust_string_lossy(scope);
     let code: serde_json::Value = match serde_json::from_str(&code_json) {
@@ -8065,8 +8239,13 @@ fn op_loader_load(
                 return loader_throw(scope, "worker loader: env capability props are not bytes");
             };
             total_size = total_size.saturating_add(props.len());
+            let script = script_value.to_rust_string_lossy(scope);
+            // A Worker hands a loaded Worker only a service it may call itself.
+            if let Err(error) = caller.may_name_service(&script, entrypoint.as_deref(), &props) {
+                return loader_throw(scope, &format!("worker loader: env: {error}"));
+            }
             routes.push(LoaderEnvRoute {
-                script: script_value.to_rust_string_lossy(scope),
+                script,
                 entrypoint,
                 props,
             });
@@ -8115,6 +8294,11 @@ fn op_loader_load(
                 )
             }
         };
+        if let Err(error) =
+            caller.may_name_service(&route.script, route.entrypoint.as_deref(), &props)
+        {
+            return loader_throw(scope, &format!("worker loader: globalOutbound: {error}"));
+        }
         let entrypoint = match route.entrypoint {
             Some(name) => Some(crate::WorkerFetchEntrypoint { name, props }),
             None if props.is_empty() => None,
@@ -8284,11 +8468,7 @@ fn op_loader_fetch(
         },
         None => RequestBodyGuard::of(&body),
     };
-    let loaded = loader_registry()
-        .lock()
-        .unwrap()
-        .get(&id)
-        .map(|entry| entry.state.clone());
+    let loaded = owned_loader_state(scope, id);
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Service);
     let stream_service = http_stream_service();
     let async_id = asyncrt::enqueue(async move {
@@ -8387,11 +8567,7 @@ fn op_loader_rpc(
     // value is an unbounded per-call allocation in the host. The harness checks
     // nothing here: it runs in the calling worker's isolate beside the
     // application's code, so only this op can bound the value.
-    let loaded = loader_registry()
-        .lock()
-        .unwrap()
-        .get(&id)
-        .map(|entry| entry.state.clone());
+    let loaded = owned_loader_state(scope, id);
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Service);
     let async_id = asyncrt::enqueue(async move {
         // The same rule as `op_loader_fetch`: the call carries cell state.
@@ -8545,7 +8721,7 @@ impl LoadedFacet {
 }
 
 /// The loader id of a class from the script's own `ctx.exports`. Loaded
-/// Workers' ids start at 1.
+/// Workers' ids are random and never zero (`fresh_loader_id`).
 const OWN_SCRIPT_LOADER: u64 = 0;
 
 /// The isolate a facet's class runs in: a loaded Worker's, or, for a class
@@ -8556,18 +8732,16 @@ enum FacetHost {
 }
 
 impl FacetHost {
-    /// Resolved in the op, while the root's turn names its slot.
-    fn of(loader: u64) -> Result<Self, String> {
+    /// Resolved in the op, while the root's turn names its slot. A loaded
+    /// Worker another isolate loaded answers as an unknown one.
+    fn of(scope: &mut v8::PinScope, loader: u64) -> Result<Self, String> {
         if loader == OWN_SCRIPT_LOADER {
             return crate::pool::current_slot()
                 .map(Self::Own)
                 .ok_or_else(|| "facet: no isolate runs this turn".to_string());
         }
-        loader_registry()
-            .lock()
-            .unwrap()
-            .get(&loader)
-            .map(|entry| Self::Loaded(entry.state.clone()))
+        owned_loader_state(scope, loader)
+            .map(Self::Loaded)
             .ok_or_else(|| "worker loader: unknown worker".to_string())
     }
 
@@ -8858,6 +9032,9 @@ fn op_facet_rpc(
     let loader = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
     let class_name = args.get(1).to_rust_string_lossy(scope);
     let parent_scope = args.get(2).to_rust_string_lossy(scope);
+    if let Err(error) = require_facet_parent(scope, &parent_scope) {
+        return loader_throw(scope, &error);
+    }
     let owner = args.get(3).to_rust_string_lossy(scope);
     let name = args.get(4).to_rust_string_lossy(scope);
     let Some(id_sc) = view_bytes(args.get(5)) else {
@@ -8879,7 +9056,7 @@ fn op_facet_rpc(
         }
         Err(error) => return loader_throw(scope, &error.to_string()),
     };
-    let host = FacetHost::of(loader);
+    let host = FacetHost::of(scope, loader);
     let trace = current_trace_context(scope);
     let async_id = asyncrt::enqueue(async move {
         let facet = prepare_facet(
@@ -8940,6 +9117,9 @@ fn op_facet_fetch(
     let loader = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
     let class_name = args.get(1).to_rust_string_lossy(scope);
     let parent_scope = args.get(2).to_rust_string_lossy(scope);
+    if let Err(error) = require_facet_parent(scope, &parent_scope) {
+        return loader_throw(scope, &error);
+    }
     let owner = args.get(3).to_rust_string_lossy(scope);
     let name = args.get(4).to_rust_string_lossy(scope);
     let Some(id_sc) = view_bytes(args.get(5)) else {
@@ -8982,7 +9162,7 @@ fn op_facet_fetch(
         }
         Err(error) => return loader_throw(scope, &error.to_string()),
     };
-    let host = FacetHost::of(loader);
+    let host = FacetHost::of(scope, loader);
     let trace = current_trace_context(scope);
     let stream_service = http_stream_service();
     // A socket in the reply is handed to this request alone (`ws_mint_bind_token`).
@@ -9052,9 +9232,12 @@ fn op_facet_abort(
     let loader = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
     let class_name = args.get(1).to_rust_string_lossy(scope);
     let parent_scope = args.get(2).to_rust_string_lossy(scope);
+    if let Err(error) = require_facet_parent(scope, &parent_scope) {
+        return loader_throw(scope, &error);
+    }
     let owner = args.get(3).to_rust_string_lossy(scope);
     let name = args.get(4).to_rust_string_lossy(scope);
-    let host = FacetHost::of(loader);
+    let host = FacetHost::of(scope, loader);
     let facet_scope = facet_scope(&class_name, &parent_scope, &owner, &name);
     // The root that recorded the facet, and the facet's place below it. A
     // parent without storage has no record to drop and no facet below.
@@ -9116,6 +9299,9 @@ fn op_facet_delete(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let parent_scope = args.get(0).to_rust_string_lossy(scope);
+    if let Err(error) = require_facet_parent(scope, &parent_scope) {
+        return loader_throw(scope, &error);
+    }
     let name = args.get(1).to_rust_string_lossy(scope);
     let parent = match storage::storage_identity(&parent_scope) {
         Ok(Some(parent)) => parent,
@@ -9170,7 +9356,18 @@ fn op_loader_drop(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
-    if let Some(entry) = loader_registry().lock().unwrap().remove(&id) {
+    let Some(owner) = scope.get_slot::<LoaderOwner>().cloned() else {
+        return;
+    };
+    let entry = {
+        let mut registry = loader_registry().lock().unwrap();
+        // Only the isolate that loaded a Worker can release it.
+        match registry.get(&id) {
+            Some(entry) if entry.owner == owner => registry.remove(&id),
+            _ => None,
+        }
+    };
+    if let Some(entry) = entry {
         // This op runs while the parent isolate is entered. The load state can
         // own the loaded isolate, and V8 forbids dropping one isolate while a
         // different isolate is entered on the same thread. Hand the final
@@ -9203,6 +9400,9 @@ fn op_do_call_impl(
     cancellable: bool,
 ) {
     let cell = args.get(0).to_rust_string_lossy(scope);
+    if let Err(error) = may_call_object(scope, &cell) {
+        return loader_throw(scope, &error);
+    }
     let name_value = args.get(1);
     let name = (!name_value.is_null_or_undefined()).then(|| name_value.to_rust_string_lossy(scope));
     let url = args.get(2).to_rust_string_lossy(scope);
@@ -9454,6 +9654,9 @@ fn op_rpc_call(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let cell = args.get(0).to_rust_string_lossy(scope);
+    if let Err(error) = may_call_object(scope, &cell) {
+        return loader_throw(scope, &error);
+    }
     let name_value = args.get(1);
     let name = (!name_value.is_null_or_undefined()).then(|| name_value.to_rust_string_lossy(scope));
     let method = args.get(2).to_rust_string_lossy(scope);
@@ -9816,6 +10019,11 @@ fn op_asset_fetch(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let script = args.get(0).to_rust_string_lossy(scope);
+    // A Worker reads only its own assets, through the binding it declares.
+    let config = isolate_config(scope);
+    if config.asset_binding.is_none() || script != config.script_name {
+        return loader_throw(scope, "assets: this Worker has no binding to those assets");
+    }
     let method = args.get(1).to_rust_string_lossy(scope);
     let url = args.get(2).to_rust_string_lossy(scope);
     let headers: Vec<(String, String)> =

@@ -3831,6 +3831,8 @@ __celld.__makeLoader = () => {
   });
 };
 
+// `script` names the target script; in a loaded Worker it is instead the index
+// of a route its parent granted, which the host resolves (`granted_service`).
 const __makeServiceBinding = __celld.__makeServiceBinding =
   (script, entrypoint = null, propsSc = undefined) => {
   const target = __named(Fetcher, {
@@ -3977,7 +3979,7 @@ const __makeServiceBinding = __celld.__makeServiceBinding =
   return binding;
 };
 
-__celld.__installLoaderEnv = (bytes, routes) => {
+__celld.__installLoaderEnv = (bytes, routeCount) => {
   const env = __sc_decode(bytes);
   const seen = new Set();
   const revive = (v) => {
@@ -3985,15 +3987,14 @@ __celld.__installLoaderEnv = (bytes, routes) => {
     const routeIndex = Object.prototype.hasOwnProperty.call(
         v, __loaderServiceMarker) ? v[__loaderServiceMarker] : undefined;
     if (Number.isSafeInteger(routeIndex) && routeIndex >= 0) {
-      // Rust supplies flat [script, entrypoint, props] triples, and the marker
-      // stores the triple index rather than an offset into that array.
-      const routeOffset = routeIndex * 3;
-      if (!Number.isSafeInteger(routeOffset) || routeOffset + 2 >= routes.length)
+      if (routeIndex >= routeCount)
         throw new DOMException(
           "Worker Loader env contains an invalid capability.",
           "DataCloneError");
-      return __makeServiceBinding(
-        routes[routeOffset], routes[routeOffset + 1], routes[routeOffset + 2]);
+      // The host keeps the route's script, entrypoint and props, and resolves
+      // the binding's calls by this index: nothing in this isolate can change
+      // what a capability reaches.
+      return __makeServiceBinding(routeIndex);
     }
     if (seen.has(v)) return v;
     seen.add(v);

@@ -32,7 +32,6 @@ use bytes::Bytes;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
@@ -1679,6 +1678,7 @@ impl ContainerEngine {
         let started = self.backend.exec(&cell.name, &params).await?;
         let process = Arc::new(ExecProcess {
             id: next_exec_id(),
+            owner: cell.scope.clone(),
             pid: started.pid,
             pty,
             io: started.io,
@@ -1738,6 +1738,9 @@ pub(crate) struct ExecStarted {
 
 pub struct ExecProcess {
     pub id: u64,
+    /// The cell whose container runs the process, the only one whose events
+    /// may use it (`js::container`).
+    pub owner: String,
     pub pid: i64,
     pub pty: bool,
     io: Box<dyn ExecIo>,
@@ -1751,9 +1754,18 @@ fn processes() -> &'static Mutex<HashMap<u64, Arc<ExecProcess>>> {
     PROCESSES.get_or_init(Default::default)
 }
 
+/// A fresh process id: random, so no script finds another's process by
+/// counting; nonzero and below 2^53, exact as the JavaScript number it
+/// crosses as.
 fn next_exec_id() -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+    loop {
+        let mut bytes = [0_u8; 8];
+        getrandom::fill(&mut bytes).expect("the OS random source is available");
+        let id = u64::from_le_bytes(bytes) & ((1 << 53) - 1);
+        if id != 0 && !processes().lock().unwrap().contains_key(&id) {
+            return id;
+        }
+    }
 }
 
 pub fn process(id: u64) -> Option<Arc<ExecProcess>> {
@@ -1827,7 +1839,7 @@ pub(crate) fn node_prefix(node: &str) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     /// A point the fake engine holds a step at, when told to, until the
     /// test opens it: what forces an interleaving instead of racing for it.
