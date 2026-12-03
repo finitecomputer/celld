@@ -1,10 +1,12 @@
+// Modified by Ryuz Corp (Cello): container ops answer only the executing cell, adapted to this fork.
 //! Host ops behind `ctx.container`.
 //!
 //! JavaScript owns the surface and every validation message, copied from
 //! workerd's `api/container.c++`; these ops perform the effects through
 //! `crate::container`. Each takes the cell scope as its first argument,
-//! the way the storage ops do, and an exec process is addressed by the id
-//! `__container_exec` returned.
+//! the way the storage ops do, and acts only when it names the cell the
+//! executing event runs (`own_cell`); an exec process is addressed by the
+//! id `__container_exec` returned.
 
 use super::*;
 use crate::container::{
@@ -39,12 +41,26 @@ fn number_arg(scope: &mut v8::PinScope, args: &v8::FunctionCallbackArguments, in
     args.get(index).integer_value(scope).unwrap_or(0).max(0) as u64
 }
 
+/// The cell an op acts for: the one the executing event runs, and only when
+/// the scope `ctx.container` passed names it. Any other scope (a
+/// `ctx.container` made or edited for another object) answers as an object
+/// with no container does: the empty scope, which no container has.
+fn own_cell(scope: &mut v8::PinScope, args: &v8::FunctionCallbackArguments) -> String {
+    let named = string_arg(scope, args, 0);
+    let executing = current_cell_event(&event_context(scope)).map(|frame| frame.storage);
+    if executing.as_deref() == Some(named.as_str()) {
+        named
+    } else {
+        String::new()
+    }
+}
+
 pub(super) fn op_container_running(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = string_arg(scope, &args, 0);
+    let cell = own_cell(scope, &args);
     let running = ready_cell(&cell).is_some_and(|cell| cell.running());
     rv.set(v8::Boolean::new(scope, running).into());
 }
@@ -56,7 +72,7 @@ pub(super) fn op_container_watch(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = string_arg(scope, &args, 0);
+    let cell = own_cell(scope, &args);
     let run = ready_cell(&cell).map_or(0, |cell| cell.watch());
     rv.set(v8::Number::new(scope, run as f64).into());
 }
@@ -68,7 +84,7 @@ pub(super) fn op_container_activate(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = string_arg(scope, &args, 0);
+    let cell = own_cell(scope, &args);
     if let Some(cell) = ready_cell(&cell) {
         cell.activate();
     }
@@ -80,7 +96,7 @@ pub(super) fn op_container_unwatch(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = string_arg(scope, &args, 0);
+    let cell = own_cell(scope, &args);
     let run = number_arg(scope, &args, 1);
     if let Some(cell) = ready_cell(&cell) {
         cell.unwatch(run);
@@ -96,7 +112,7 @@ pub(super) fn op_container_ended(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = string_arg(scope, &args, 0);
+    let cell = own_cell(scope, &args);
     let run = number_arg(scope, &args, 1);
     let Some(ended) = ready_cell(&cell).and_then(|cell| cell.ended(run)) else {
         rv.set(v8::null(scope).into());
@@ -119,7 +135,7 @@ pub(super) fn op_container_address(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = string_arg(scope, &args, 0);
+    let cell = own_cell(scope, &args);
     let port = number_arg(scope, &args, 1) as u16;
     let address = ready_cell(&cell)
         .ok_or_else(|| "this Durable Object has no container".to_string())
@@ -136,7 +152,7 @@ pub(super) fn op_container_inspect(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = string_arg(scope, &args, 0);
+    let cell = own_cell(scope, &args);
     let info = ready_cell(&cell).and_then(|cell| cell.inspect());
     let text = info.map_or_else(|| "null".to_string(), |info| info.to_string());
     rv.set(v8::String::new(scope, &text).unwrap().into());
@@ -148,7 +164,7 @@ pub(super) fn op_container_images(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = string_arg(scope, &args, 0);
+    let cell = own_cell(scope, &args);
     let class = cell.split(':').next().unwrap_or_default();
     let images = ready_cell(&cell)
         .map(|cell| cell.images().clone())
@@ -190,7 +206,7 @@ pub(super) fn op_container_start(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = string_arg(scope, &args, 0);
+    let cell = own_cell(scope, &args);
     let raw = string_arg(scope, &args, 1);
     let request: StartArgs = match serde_json::from_str(&raw) {
         Ok(request) => request,
@@ -244,7 +260,7 @@ pub(super) fn op_container_monitor(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = string_arg(scope, &args, 0);
+    let cell = own_cell(scope, &args);
     // fork: the run its `monitor()` registered (`__container_watch`)
     let run = number_arg(scope, &args, 1);
     let async_id = asyncrt::enqueue_unrefed(async move {
@@ -262,7 +278,7 @@ pub(super) fn op_container_destroy(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = string_arg(scope, &args, 0);
+    let cell = own_cell(scope, &args);
     let async_id = asyncrt::enqueue(async move {
         let (engine, cell) = cell_for(&cell).await?;
         engine
@@ -279,7 +295,7 @@ pub(super) fn op_container_signal(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = string_arg(scope, &args, 0);
+    let cell = own_cell(scope, &args);
     let signal = number_arg(scope, &args, 1) as u32;
     let async_id = asyncrt::enqueue(async move {
         let (engine, cell) = cell_for(&cell).await?;
@@ -297,7 +313,7 @@ pub(super) fn op_container_inactivity(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = string_arg(scope, &args, 0);
+    let cell = own_cell(scope, &args);
     let duration = number_arg(scope, &args, 1);
     let async_id = asyncrt::enqueue(async move {
         let (_, cell) = cell_for(&cell).await?;
@@ -313,7 +329,7 @@ pub(super) fn op_container_snapshot(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = string_arg(scope, &args, 0);
+    let cell = own_cell(scope, &args);
     let name = args.get(1);
     let name = (!name.is_null_or_undefined()).then(|| name.to_rust_string_lossy(scope));
     let async_id = asyncrt::enqueue(async move {
@@ -342,7 +358,7 @@ pub(super) fn op_container_intercept(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = string_arg(scope, &args, 0);
+    let cell = own_cell(scope, &args);
     let raw = string_arg(scope, &args, 1);
     let props = view_bytes(args.get(2)).unwrap_or_default();
     let request: InterceptArgs = match serde_json::from_str(&raw) {
@@ -354,6 +370,14 @@ pub(super) fn op_container_intercept(
         "https" => "https",
         _ => return loader_throw(scope, "intercept: the scheme is http or https"),
     };
+    // A container's requests reach only a service its object may call.
+    if let Err(error) = isolate_config(scope).may_name_service(
+        &request.script,
+        request.entrypoint.as_deref(),
+        &props,
+    ) {
+        return loader_throw(scope, &format!("intercept: {error}"));
+    }
     let route = ServiceRoute {
         generation: current_generation(scope),
         script: request.script,
@@ -395,7 +419,7 @@ pub(super) fn op_container_exec(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = string_arg(scope, &args, 0);
+    let cell = own_cell(scope, &args);
     let raw = string_arg(scope, &args, 1);
     let request: ExecArgs = match serde_json::from_str(&raw) {
         Ok(request) => request,

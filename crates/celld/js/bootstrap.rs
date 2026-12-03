@@ -712,21 +712,9 @@ pub(super) fn build_env(scope: &mut v8::PinScope, config: &WorkerConfig) -> Resu
     run_host_snippet(scope, "env install failed", &src)?;
     if let Some(env) = &config.loader_env {
         let installer = internal_function(scope, "__installLoaderEnv")?;
-        // A flat [script, entrypoint, props, ...] array avoids one V8 array
-        // allocation for every capability that the parent transfers.
-        let routes = v8::Array::new(scope, env.routes.len().saturating_mul(3) as i32);
-        for (index, route) in env.routes.iter().enumerate() {
-            let offset = (index * 3) as u32;
-            let script = v8::String::new(scope, &route.script).unwrap();
-            routes.set_index(scope, offset, script.into());
-            let entrypoint: v8::Local<v8::Value> = match &route.entrypoint {
-                Some(name) => v8::String::new(scope, name).unwrap().into(),
-                None => v8::null(scope).into(),
-            };
-            routes.set_index(scope, offset + 1, entrypoint);
-            let props = super::bytes_value(scope, route.props.clone());
-            routes.set_index(scope, offset + 2, props);
-        }
+        // Only the number of routes: each capability's script, entrypoint and
+        // props stay with the host, which resolves a call by route index.
+        let routes = v8::Integer::new_from_unsigned(scope, env.routes.len() as u32);
         let bytes = super::bytes_value(scope, env.bytes.clone());
         let tc = std::pin::pin!(v8::TryCatch::new(scope));
         let tc = &mut tc.init();
