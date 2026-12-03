@@ -206,14 +206,10 @@ fn a_socket_answers_only_its_owner() {
         "{attack}\n{}",
         dev.output()
     );
-    assert!(
-        attack["join"]
-            .as_str()
-            .unwrap_or_default()
-            .starts_with("error: "),
+    assert_eq!(
+        attack["join"], "error: WebSocket target was not handed to this caller",
         "{attack}"
     );
-    assert!(id > f64::from(1u32 << 20), "a small socket id: {who}");
 }
 
 /// A Box opens a TCP socket in one request and keeps its writer while that
@@ -244,10 +240,23 @@ export class Box extends DurableObject {
       this.released = new Promise((resolve) => { this.release = resolve; });
       this.ready = true;
       await this.released;
+      // Its own socket still works after another request's attempt.
+      let wrote;
+      try {
+        await writer.write(te.encode("end|"));
+        while (!seen.includes("end|")) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          seen += td.decode(value);
+        }
+        wrote = "ok";
+      } catch (e) {
+        wrote = "error: " + e.message;
+      }
       reader.releaseLock();
       writer.releaseLock();
       await socket.close();
-      return Response.json({ seen });
+      return Response.json({ seen, wrote });
     }
     if (url.pathname === "/ready") return Response.json({ ready: this.ready === true });
     let result;
@@ -296,8 +305,8 @@ fn serve_tcp_echo() -> (u16, std::sync::mpsc::Receiver<Vec<u8>>) {
 }
 
 // Goal: a TCP socket answers only the request that opened it: another
-// request of the same object, holding its writer, writes nothing, and what
-// the opener wrote arrives.
+// request of the same object, holding its writer, is refused and writes
+// nothing, and the opener's socket keeps working, before and after.
 #[test]
 fn a_tcp_socket_answers_only_the_request_that_opened_it() {
     let (echo, received) = serve_tcp_echo();
@@ -315,20 +324,146 @@ fn a_tcp_socket_answers_only_the_request_that_opened_it() {
     }
     let (steal, _) = dev.json("/steal");
     let opened = opener.join().unwrap();
-    assert_eq!(opened["seen"], "own|", "{opened}");
-    // The opener's close ends the connection, after every byte written to it.
-    let sent = received.recv_timeout(Duration::from_secs(30)).unwrap();
     assert_eq!(
-        String::from_utf8_lossy(&sent),
-        "own|",
+        steal["result"], "error: Cannot perform I/O on behalf of a different request.",
+        "{steal}"
+    );
+    assert_eq!(
+        opened,
+        serde_json::json!({ "seen": "own|end|", "wrote": "ok" }),
         "{steal}\n{}",
         dev.output()
     );
+    // The opener's close ends the connection, after every byte written to it.
+    let sent = received.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(String::from_utf8_lossy(&sent), "own|end|", "{steal}");
+}
+
+/// A Server object hands its client end to a Caller object, which keeps the
+/// 101 it got in one request while another request of its own reaches for
+/// it; and the Server hands the same client end over a second time.
+const HANDOVER_WORKER: &str = r#"
+import { DurableObject } from "cloudflare:workers";
+
+export class Server extends DurableObject {
+  async fetch(request) {
+    if (new URL(request.url).pathname === "/again") {
+      return new Response(null, { status: 101, webSocket: this.client });
+    }
+    const [client, server] = Object.values(new WebSocketPair());
+    server.accept();
+    server.addEventListener("message", (event) => server.send("echo " + event.data));
+    this.client = client;
+    return new Response(null, { status: 101, webSocket: client });
+  }
+}
+
+const upgrade = { headers: { Upgrade: "websocket" } };
+
+// One message's answer, or "no answer" after a bound.
+const roundTrip = (socket, text) => new Promise((resolve) => {
+  const late = setTimeout(() => resolve("no answer"), 10_000);
+  socket.addEventListener("message", (event) => {
+    clearTimeout(late);
+    resolve(event.data);
+  }, { once: true });
+  socket.send(text);
+});
+
+const attempt = async (f) => {
+  try { return await f(); } catch (e) { return "error: " + String(e && e.message || e); }
+};
+
+export class Caller extends DurableObject {
+  async fetch(request) {
+    const server = this.env.SERVER.getByName(new URL(request.url).searchParams.get("server"));
+    switch (new URL(request.url).pathname) {
+      case "/hold": {
+        this.held = await server.fetch("https://server/open", upgrade);
+        this.released = new Promise((resolve) => { this.release = resolve; });
+        this.ready = true;
+        await this.released;
+        const socket = this.held.webSocket;
+        socket.accept();
+        return Response.json({ mine: await roundTrip(socket, "mine") });
+      }
+      case "/ready":
+        return Response.json({ ready: this.ready === true });
+      case "/take": {
+        const took = await attempt(async () => {
+          this.held.webSocket.accept();
+          return "accepted";
+        });
+        this.release();
+        return Response.json({ took });
+      }
+      case "/twice": {
+        const first = (await server.fetch("https://server/open", upgrade)).webSocket;
+        first.accept();
+        const before = await roundTrip(first, "one");
+        const second = await attempt(async () => {
+          const other = (await server.fetch("https://server/again", upgrade)).webSocket;
+          other.accept();
+          return "accepted: " + await roundTrip(other, "two");
+        });
+        const after = await roundTrip(first, "three");
+        return Response.json({ before, second, after });
+      }
+    }
+    return new Response("where?", { status: 404 });
+  }
+}
+
+export default {
+  fetch(request, env) {
+    return env.CALLER.getByName("caller").fetch(request);
+  },
+};
+"#;
+
+// Goal: a socket handed to one request is that request's: another request
+// of the same object that reaches for the 101 is refused, and the request it
+// was handed to still joins it.
+#[test]
+fn a_handed_over_socket_is_the_receiving_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    loader_project(dir.path(), HANDOVER_WORKER, &["Caller", "Server"]);
+    let dev = Arc::new(Dev::start(dir.path()));
+    let holder = {
+        let dev = dev.clone();
+        std::thread::spawn(move || dev.json("/hold?server=held").0)
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while dev.json("/ready").0["ready"] != true {
+        assert!(Instant::now() < deadline, "never held:\n{}", dev.output());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (take, _) = dev.json("/take");
+    let held = holder.join().unwrap();
+    assert_eq!(
+        take["took"],
+        "error: WebSocket target was not handed to this caller",
+        "{held}\n{}",
+        dev.output()
+    );
+    assert_eq!(held["mine"], "echo mine", "{take}\n{}", dev.output());
+}
+
+// Goal: an object hands its socket over once: a second response with the
+// same client end is refused, and the first connection keeps carrying
+// frames both ways.
+#[test]
+fn a_socket_is_handed_over_once() {
+    let dir = tempfile::tempdir().unwrap();
+    loader_project(dir.path(), HANDOVER_WORKER, &["Caller", "Server"]);
+    let dev = Dev::start(dir.path());
+    let (got, _) = dev.json("/twice?server=twice");
+    assert_eq!(got["before"], "echo one", "{got}\n{}", dev.output());
+    assert_eq!(got["after"], "echo three", "{got}\n{}", dev.output());
+    let second = got["second"].as_str().unwrap_or_default();
     assert!(
-        steal["result"]
-            .as_str()
-            .unwrap_or_default()
-            .starts_with("error: "),
-        "{steal}"
+        second.starts_with("error: ") && second.contains("hand over"),
+        "{got}\n{}",
+        dev.output()
     );
 }

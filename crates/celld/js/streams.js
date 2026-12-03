@@ -124,6 +124,9 @@ class ReadableStreamDefaultReader {
       return Promise.reject(
         new TypeError(RELEASED));
     const s = this.#stream;
+    // A host stream's check on its caller; see WritableStream._guard.
+    const refused = s._guard?.();
+    if (refused) return Promise.reject(refused);
     s._disturbed = true;
     if (s._errored)
       return Promise.reject(s._error);

@@ -58,16 +58,18 @@ fn own_socket_cell(scope: &mut v8::PinScope, cell: &str, what: &str) -> Result<(
 }
 
 /// Whether the host may attach a client to the socket a response names: the
-/// responding cell's own socket, a socket the responder was handed (its
-/// single-use token, spent here), or a parked cross-node upgrade, whose id is
-/// random and claimed once.
-pub(super) fn ws_response_target_allowed(cell: Option<&str>, target: &WsTarget) -> bool {
-    if target.tunnel.is_some() {
+/// responding cell's own socket, handed over once, or a socket or parked
+/// cross-node upgrade handed to the responding request (its single-use
+/// token, spent here).
+pub(super) fn ws_response_target_allowed(
+    cell: Option<&str>,
+    responder: &Arc<IoContext>,
+    target: &WsTarget,
+) -> bool {
+    if target.tunnel.is_none() && ws_hand_over_own(cell, target) {
         return true;
     }
-    let own = cell == Some(target.scope.as_str())
-        && matches!(ws_owner(target.id), Some(WsOwner::Cell(owner)) if owner == target.scope);
-    own || ws_spend_bind_token(target)
+    ws_spend_bind_token(target, responder)
 }
 
 #[derive(Default)]
@@ -83,7 +85,7 @@ fn prepare_worker_websocket_handoff(owner: &Arc<IoContext>, id: u64) {
     let (inbound, receiver) = ws_pull_channel();
     ws_pull_register(id, receiver, Arc::downgrade(owner));
     ws_register_outbound(id, "", None);
-    ws_track_request_socket(id);
+    ws_track_request_socket(owner, id);
     let registry = ws_registry();
     let replaced = registry.lock().unwrap().worker_handoffs.insert(id, inbound);
     drop(replaced);
@@ -100,7 +102,7 @@ pub(super) fn transfer_worker_websocket_handoff(
     let inbound = ws_registry().lock().unwrap().worker_handoffs.remove(&id)?;
     // The response now owns cleanup. Transfer the frame channel and request
     // ownership together so request retirement cannot close a returned socket.
-    current_context()
+    responder
         .sockets
         .lock()
         .unwrap()
@@ -137,9 +139,11 @@ pub(super) fn ws_close_request_sockets(opened: Vec<u64>) {
     }
 }
 
-/// Account a Worker socket to the request that opened it.
-fn ws_track_request_socket(id: u64) {
-    current_context().sockets.lock().unwrap().push(id);
+/// Account a Worker socket to the request that opened it: the context its
+/// owner names (`ws_pull_register`), so the request that owns a socket is the
+/// one whose end closes it.
+fn ws_track_request_socket(context: &IoContext, id: u64) {
+    context.sockets.lock().unwrap().push(id);
 }
 
 pub(super) fn ws_capture_begin() {
@@ -481,7 +485,7 @@ pub(super) fn op_ws_upgrade(
     let pull = cell.is_empty().then(|| {
         let (pull_tx, pull_rx) = ws_pull_channel();
         ws_pull_register(id, pull_rx, Arc::downgrade(&context));
-        ws_track_request_socket(id);
+        ws_track_request_socket(&context, id);
         pull_tx
     });
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -618,7 +622,7 @@ pub(super) fn op_ws_connect(
     let pull = cell.is_empty().then(|| {
         let (pull_tx, pull_rx) = ws_pull_channel();
         ws_pull_register(id, pull_rx, Arc::downgrade(&context));
-        ws_track_request_socket(id);
+        ws_track_request_socket(&context, id);
         pull_tx
     });
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -693,13 +697,13 @@ pub(super) fn op_ws_bind_target(
     }
     // The target is another object's socket, so only the single-use token
     // minted when its 101 reached this script can join it.
-    if target.tunnel.is_some() || !ws_spend_bind_token(&target) {
+    if target.tunnel.is_some() || !ws_spend_bind_token(&target, &context) {
         return loader_throw(scope, "WebSocket target was not handed to this caller");
     }
     let (pull_tx, pull_rx) = ws_pull_channel();
     ws_pull_register(id, pull_rx, Arc::downgrade(&context));
     if cell.is_empty() {
-        ws_track_request_socket(id);
+        ws_track_request_socket(&context, id);
     }
     // Registered here, on the JS thread, so a frame sent between this op and
     // the pipe task buffers as a pending frame instead of being dropped for
@@ -794,7 +798,7 @@ pub(super) fn op_ws_accept(
                 pending: Vec::new(),
                 auto_response_at: None,
                 facet: None,
-                bind_token: None,
+                handoff: WsHandoff::default(),
             });
         replaced_regular_scope
     };
@@ -833,7 +837,7 @@ pub(super) fn op_ws_accept_regular(
                 pending: Vec::new(),
                 auto_response_at: None,
                 facet: None,
-                bind_token: None,
+                handoff: WsHandoff::default(),
             });
             true
         } else {

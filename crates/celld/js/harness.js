@@ -10881,12 +10881,14 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
       // Bind before the pump: the op registers this socket's queue on this
       // thread, so the first `__ws_next` cannot run ahead of it.
       if (this._boundTarget !== null && !this._bound) {
-        this._bound = true;
+        // Bound once the host takes it: a join the host refuses leaves the
+        // socket to the request it was handed to.
         __ws_bind_target(
           this._id,
           JSON.stringify(this._boundTarget),
           __currentActorScope(),
         );
+        this._bound = true;
       }
       this.readyState = WebSocket.READY_STATE_OPEN;
       if (this._polled) this._startPump();

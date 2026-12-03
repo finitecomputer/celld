@@ -664,6 +664,7 @@ pub(crate) fn park_upgrade(upgrade: hyper::upgrade::OnUpgrade) -> u64 {
 }
 
 fn remove_upgrade(parked: u64) -> Option<hyper::upgrade::OnUpgrade> {
+    celld::js::ws_forget_tunnel(parked);
     TUNNEL_UPGRADES
         .get_or_init(Default::default)
         .lock()

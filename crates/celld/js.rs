@@ -7065,6 +7065,7 @@ ops! { OP_NAMES, install_op_functions,
         "__tcp_write" => tcp::op_tcp_write,
         "__tcp_shutdown" => tcp::op_tcp_shutdown,
         "__tcp_close" => tcp::op_tcp_close,
+        "__tcp_foreign" => tcp::op_tcp_foreign,
         "__tcp_starttls" => tcp::op_tcp_starttls,
         "__container_running" => container::op_container_running,
         "__container_address" => container::op_container_address,
@@ -7685,11 +7686,13 @@ fn op_svc_call_impl(
         reply: tx,
     };
     let stream_service = http_stream_service();
+    // A socket in the reply is handed to this request alone (`ws_mint_bind_token`).
+    let receiver = Arc::downgrade(&event_context(scope));
     let id = asyncrt::enqueue(async move {
         let mut cancel_guard = cancel_guard;
         gated_channel_send(gate, &SVC_CALL_TX, request, "no service binding channel").await?;
         let result = match rx.await {
-            Ok(Ok(response)) => encode_http_response(response, true, &stream_service),
+            Ok(Ok(response)) => encode_http_response(response, Some(&receiver), &stream_service),
             Ok(Err(error)) => Err(format!("{error}")),
             Err(error) => Err(format!("service dropped: {error}")),
         };
@@ -8323,7 +8326,7 @@ fn op_loader_fetch(
         // context. That context owns an unread body tail through its
         // waitUntil work.
         body_guard.disarm();
-        encode_http_response(response, false, &stream_service)
+        encode_http_response(response, None, &stream_service)
     });
     let response = promise_for(scope, async_id);
     if let Some(request_id) = cancel_id {
@@ -8967,6 +8970,8 @@ fn op_facet_fetch(
     let host = FacetHost::of(loader);
     let trace = current_trace_context(scope);
     let stream_service = http_stream_service();
+    // A socket in the reply is handed to this request alone (`ws_mint_bind_token`).
+    let receiver = Arc::downgrade(&event_context(scope));
     let async_id = asyncrt::enqueue(async move {
         let facet = prepare_facet(
             host?,
@@ -9012,7 +9017,7 @@ fn op_facet_fetch(
                 };
                 facet.gate_response(socket).await?;
                 facet.attach_websocket(&response);
-                encode_http_response(response, true, &stream_service)
+                encode_http_response(response, Some(&receiver), &stream_service)
             }
             Ok(Err(error)) => Err(format!("{error}")),
             Err(_) => match driving.await {
@@ -9252,10 +9257,12 @@ fn op_do_call_impl(
         parent: current_trace_context(scope),
     };
     let stream_service = http_stream_service();
+    // A socket in the reply is handed to this request alone (`ws_mint_bind_token`).
+    let receiver = Arc::downgrade(&event_context(scope));
     let id = asyncrt::enqueue(async move {
         gated_channel_send(gate, &DO_CALL_TX, request, "no proxy channel").await?;
         let result = match rx.await {
-            Ok(Ok(response)) => encode_http_response(response, true, &stream_service),
+            Ok(Ok(response)) => encode_http_response(response, Some(&receiver), &stream_service),
             Ok(Err(e)) => Err(format!("{e}")),
             Err(e) => Err(format!("proxy dropped: {e}")),
         };
@@ -9564,11 +9571,15 @@ fn op_fetch(
             reply: tx,
         };
         let stream_service = http_stream_service();
+        // A socket in the reply is handed to this request alone (`ws_mint_bind_token`).
+        let receiver = Arc::downgrade(&event_context(scope));
         let id = asyncrt::enqueue(async move {
             let mut cancel_guard = cancel_guard;
             gated_channel_send(gate, &SVC_CALL_TX, request, "no service binding channel").await?;
             let result = match rx.await {
-                Ok(Ok(response)) => encode_http_response(response, true, &stream_service),
+                Ok(Ok(response)) => {
+                    encode_http_response(response, Some(&receiver), &stream_service)
+                }
                 Ok(Err(error)) => Err(format!("{error}")),
                 Err(error) => Err(format!("globalOutbound Fetcher dropped: {error}")),
             };
@@ -9811,7 +9822,7 @@ fn op_asset_fetch(
             return Err("no asset resolver channel".to_string());
         }
         match rx.await {
-            Ok(Ok(response)) => encode_http_response(response, false, &stream_service),
+            Ok(Ok(response)) => encode_http_response(response, None, &stream_service),
             Ok(Err(error)) => Err(format!("asset fetch: {error}")),
             Err(error) => Err(format!("asset resolver dropped: {error}")),
         }
@@ -13160,7 +13171,7 @@ fn read_response(
         .unwrap_or_else(|| "null".into());
     let ws: Option<WsTarget> = serde_json::from_str(&ws_json).ok();
     if let Some(target) = &ws {
-        if !websocket::ws_response_target_allowed(cell, target) {
+        if !websocket::ws_response_target_allowed(cell, responder, target) {
             return Err(anyhow!(
                 "the response's WebSocket is not the responder's to hand over"
             ));

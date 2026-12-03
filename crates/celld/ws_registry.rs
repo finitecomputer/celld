@@ -533,10 +533,20 @@ pub struct WsMeta {
     /// facet accepted, dialed, or bound. `None` for a socket of an ordinary
     /// cell. `scope` then names the facet.
     pub facet: Option<FacetSocket>,
-    /// The single-use token that lets one caller join this socket or return
-    /// it: minted when a response carrying it crosses to the caller's script
-    /// (`ws_mint_bind_token`), spent by the join or the return.
-    pub bind_token: Option<u64>,
+    /// How the socket has been handed to another object or request.
+    pub handoff: WsHandoff,
+}
+
+/// A socket's handover to another object or request. A socket is handed over
+/// once: its own cell returns it once, and each hop it then crosses holds a
+/// single-use token minted for the request it reaches (`ws_mint_bind_token`).
+#[derive(Default)]
+#[doc(hidden)]
+pub struct WsHandoff {
+    /// Handed over already, so its cell cannot hand it over again.
+    given: bool,
+    /// The outstanding token, and the request it was minted for.
+    token: Option<(u64, Weak<IoContext>)>,
 }
 
 /// Where the events of a facet's socket go, and what proves their output.
@@ -609,6 +619,9 @@ pub(crate) struct WebSocketService {
     registry: Arc<std::sync::Mutex<WsRegistry>>,
     regular_counts: Arc<std::sync::Mutex<HashMap<String, usize>>>,
     auto_responses: Arc<std::sync::Mutex<HashMap<String, (String, String)>>>,
+    /// The outstanding token for each parked cross-node upgrade, and the
+    /// request it was minted for: a parked upgrade has no socket record here.
+    tunnel_tokens: Arc<TunnelTokens>,
     pull: Arc<WsPullRegistry>,
     flush: Arc<WsFlushState>,
 }
@@ -619,6 +632,7 @@ impl Default for WebSocketService {
             registry: Arc::new(std::sync::Mutex::new(WsRegistry::default())),
             regular_counts: Arc::new(std::sync::Mutex::new(HashMap::new())),
             auto_responses: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            tunnel_tokens: Arc::new(std::sync::Mutex::new(HashMap::new())),
             pull: Arc::new(std::sync::Mutex::new(HashMap::new())),
             flush: Arc::new(WsFlushState::default()),
         }
@@ -803,6 +817,10 @@ pub(crate) fn ws_id_registered(id: u64) -> bool {
     registered || ws_pull().lock().unwrap().contains_key(&id)
 }
 
+/// Each parked cross-node upgrade's outstanding token, and the request it
+/// was minted for.
+type TunnelTokens = std::sync::Mutex<HashMap<u64, (u64, Weak<IoContext>)>>;
+
 /// Who may name a socket from script.
 pub(crate) enum WsOwner {
     /// A cell's socket: its scope, which a cell woken from hibernation still
@@ -846,39 +864,94 @@ pub(crate) fn ws_owner(id: u64) -> Option<WsOwner> {
         .map(|entry| WsOwner::Request(entry.owner.clone()))
 }
 
-/// Mint the single-use token for the local socket `target` names, as the
-/// response carrying it crosses to a caller's script. `None` for a socket
-/// this node holds no record of, which then can be neither joined nor
-/// returned.
-pub(crate) fn ws_mint_bind_token(target: &WsTarget) -> Option<u64> {
-    let token = random_socket_number();
-    let registry = ws_registry();
-    let mut registry = registry.lock().unwrap();
-    let meta = registry
-        .metadata
-        .get_mut(&target.id)
-        .filter(|meta| meta.scope == target.scope)?;
-    meta.bind_token = Some(token);
-    Some(token)
+fn ws_tunnel_tokens() -> Arc<TunnelTokens> {
+    asyncrt::services().websockets().tunnel_tokens.clone()
 }
 
-/// Spend `target`'s token: true only when it is the one minted for that
-/// socket, under that scope.
-pub(crate) fn ws_spend_bind_token(target: &WsTarget) -> bool {
-    let Some(token) = target.bind else {
+/// Let the cell `cell` hand over its own socket `target` in the response it
+/// answers with: once, and never after the socket was handed over.
+pub(crate) fn ws_hand_over_own(cell: Option<&str>, target: &WsTarget) -> bool {
+    if cell != Some(target.scope.as_str()) {
         return false;
-    };
+    }
     let registry = ws_registry();
     let mut registry = registry.lock().unwrap();
     let Some(meta) = registry
         .metadata
         .get_mut(&target.id)
-        .filter(|meta| meta.scope == target.scope && meta.bind_token == Some(token))
+        .filter(|meta| meta.scope == target.scope && !meta.handoff.given)
     else {
         return false;
     };
-    meta.bind_token = None;
+    meta.handoff.given = true;
     true
+}
+
+/// Mint the single-use token for the socket `target` names, as the response
+/// carrying it crosses to `receiver`'s script. One handover is outstanding at
+/// a time, so `None` while another is, and for a socket this node holds no
+/// record of: such a target can be neither joined nor returned.
+pub(crate) fn ws_mint_bind_token(target: &WsTarget, receiver: &Weak<IoContext>) -> Option<u64> {
+    let token = random_socket_number();
+    if let Some(parked) = target.tunnel {
+        let tokens = ws_tunnel_tokens();
+        let mut tokens = tokens.lock().unwrap();
+        if tokens.contains_key(&parked) {
+            return None;
+        }
+        tokens.insert(parked, (token, receiver.clone()));
+        return Some(token);
+    }
+    let registry = ws_registry();
+    let mut registry = registry.lock().unwrap();
+    let meta = registry
+        .metadata
+        .get_mut(&target.id)
+        .filter(|meta| meta.scope == target.scope && meta.handoff.token.is_none())?;
+    meta.handoff = WsHandoff {
+        given: true,
+        token: Some((token, receiver.clone())),
+    };
+    Some(token)
+}
+
+/// Spend `target`'s token for `receiver`: true only when it is the one
+/// minted for that socket and for that request.
+pub(crate) fn ws_spend_bind_token(target: &WsTarget, receiver: &Arc<IoContext>) -> bool {
+    let Some(token) = target.bind else {
+        return false;
+    };
+    let minted = |(minted, owner): &(u64, Weak<IoContext>)| {
+        *minted == token
+            && owner
+                .upgrade()
+                .is_some_and(|owner| Arc::ptr_eq(&owner, receiver))
+    };
+    if let Some(parked) = target.tunnel {
+        let tokens = ws_tunnel_tokens();
+        let mut tokens = tokens.lock().unwrap();
+        return tokens.get(&parked).is_some_and(minted) && tokens.remove(&parked).is_some();
+    }
+    let registry = ws_registry();
+    let mut registry = registry.lock().unwrap();
+    let Some(meta) = registry
+        .metadata
+        .get_mut(&target.id)
+        .filter(|meta| meta.scope == target.scope)
+    else {
+        return false;
+    };
+    if !meta.handoff.token.as_ref().is_some_and(minted) {
+        return false;
+    }
+    meta.handoff.token = None;
+    true
+}
+
+/// Drop the token of a parked upgrade that left the parking lot.
+#[doc(hidden)]
+pub fn ws_forget_tunnel(parked: u64) {
+    ws_tunnel_tokens().lock().unwrap().remove(&parked);
 }
 pub fn ws_register(id: u64, tx: tokio::sync::mpsc::UnboundedSender<WsOut>) {
     ws_registry().lock().unwrap().register(id, tx);
@@ -904,7 +977,7 @@ pub(crate) fn ws_register_hibernatable_for_test(
             pending: Vec::new(),
             auto_response_at: None,
             facet: None,
-            bind_token: None,
+            handoff: WsHandoff::default(),
         },
     );
 }
@@ -924,7 +997,7 @@ pub fn ws_register_outbound(id: u64, scope: &str, facet: Option<FacetSocket>) {
                 pending: Vec::new(),
                 auto_response_at: None,
                 facet,
-                bind_token: None,
+                handoff: WsHandoff::default(),
             });
             true
         } else {

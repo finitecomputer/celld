@@ -188,7 +188,8 @@ pub(super) fn op_tcp_connect(
     // The id exists before the connection does, so the request context
     // can own the socket even if the event ends mid-connect.
     let id = next_id();
-    current_context().tcp_sockets.lock().unwrap().push(id);
+    // Owned and freed by one context: the one whose code opened it.
+    context.tcp_sockets.lock().unwrap().push(id);
     let gate = egress_gate_request(&context, celld_logic::Channel::Tcp);
     let owner = Arc::downgrade(&context);
     let async_id = asyncrt::enqueue(async move {
@@ -300,6 +301,21 @@ pub(super) fn op_tcp_shutdown(
     rv.set(promise_for(scope, async_id));
 }
 
+/// `__tcp_foreign(id)`: whether socket `id` is open and another request's.
+/// The socket's streams ask before taking a call, so a call from another
+/// request is refused at once and the owner's stream stays usable.
+pub(super) fn op_tcp_foreign(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
+    let context = event_context(scope);
+    let open = registry().lock().unwrap().contains_key(&id);
+    let foreign = open && owned(id, &context, |_| ()).is_none();
+    rv.set(v8::Boolean::new(scope, foreign).into());
+}
+
 pub(super) fn op_tcp_close(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -333,7 +349,7 @@ pub(super) fn op_tcp_starttls(
         return loader_throw(scope, "startTls(): socket is closed");
     }
     let new_id = next_id();
-    current_context().tcp_sockets.lock().unwrap().push(new_id);
+    context.tcp_sockets.lock().unwrap().push(new_id);
     let gate = egress_gate_request(&context, celld_logic::Channel::Tcp);
     let owner = Arc::downgrade(&context);
     let async_id = asyncrt::enqueue(async move {

@@ -1746,27 +1746,25 @@ pub(crate) fn claim_http_stream(stream_id: u64) -> Option<HttpStreamClaim> {
 /// Encode a host response for the JS side. A text body crosses as a
 /// JS string (cheap, lossless), binary as a byte array, and a streaming body
 /// by id — serializing a Vec<u8> as a JSON number array is the dominant cost
-/// for real DO responses. `ws_target` is carried by the paths that can answer
+/// for real DO responses. `ws_receiver` is given by the paths that can answer
 /// with a WebSocket upgrade: a Durable Object call and a service-binding call.
 pub(crate) fn encode_http_response(
     mut response: HttpResponse,
-    ws_target: bool,
+    ws_receiver: Option<&std::sync::Weak<crate::js::IoContext>>,
     stream_service: &Arc<HttpStreamService>,
 ) -> Result<String, String> {
     let mut obj = serde_json::json!({
         "status": response.status,
         "headers": response.headers,
     });
-    if ws_target {
+    if let Some(receiver) = ws_receiver {
         let target = match response.websocket.as_ref() {
             Some(HttpResponseWebSocket::Cell(target)) => {
-                // The caller's script may join or return this socket once:
-                // it carries a token minted for this crossing. A parked
-                // cross-node upgrade has no socket here to hold one.
+                // The receiving request may join or return this socket
+                // once: it carries a token minted for this crossing and for
+                // that request.
                 let mut target = target.clone();
-                if target.tunnel.is_none() {
-                    target.bind = crate::ws_registry::ws_mint_bind_token(&target);
-                }
+                target.bind = crate::ws_registry::ws_mint_bind_token(&target, receiver);
                 Some(target)
             }
             _ => None,

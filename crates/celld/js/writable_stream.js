@@ -148,6 +148,8 @@ class WritableStreamDefaultWriter {
     if (this.#released)
       return Promise.reject(
         new TypeError("This WritableStream writer has been released."));
+    const refused = this.#stream._guard?.();
+    if (refused) return Promise.reject(refused);
     return this.#stream._write(chunk);
   }
 
@@ -155,6 +157,8 @@ class WritableStreamDefaultWriter {
     if (this.#released)
       return Promise.reject(
         new TypeError("This WritableStream writer has been released."));
+    const refused = this.#stream._guard?.();
+    if (refused) return Promise.reject(refused);
     return this.#stream._close();
   }
 
@@ -162,6 +166,8 @@ class WritableStreamDefaultWriter {
     if (this.#released)
       return Promise.reject(
         new TypeError("This WritableStream writer has been released."));
+    const refused = this.#stream._guard?.();
+    if (refused) return Promise.reject(refused);
     return this.#stream._abort(reason);
   }
 
@@ -199,6 +205,11 @@ class WritableStreamDefaultWriter {
 
 class WritableStream {
   _sink = null;
+  // A host stream's check on its caller (a socket answers only the request
+  // that opened it): an error for a caller it refuses, which the writer
+  // rejects with before the stream sees the call, so the stream stays the
+  // owner's.
+  _guard = null;
   _locked = false;
   _state = 'writable'; // writable|erroring|errored|closed
   _storedError = undefined;

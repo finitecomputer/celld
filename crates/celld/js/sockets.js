@@ -128,6 +128,15 @@
         abort() {},
       });
 
+      // The socket answers only the request that opened it. Another's call
+      // is refused before it reaches a stream, so the owner's streams stay
+      // usable; the host refuses it again at the op.
+      const guard = () => socket._id !== null && __tcp_foreign(socket._id)
+        ? new TypeError("Cannot perform I/O on behalf of a different request.")
+        : undefined;
+      this._readable._guard = guard;
+      this._writable._guard = guard;
+
       // A failed connection fails everything the socket exposes.
       opening.catch((error) => {
         this._closing = true;
