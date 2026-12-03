@@ -172,6 +172,8 @@ class WritableStreamDefaultWriter {
   }
 
   releaseLock() {
+    const refused = this.#stream._guard?.();
+    if (refused) throw refused;
     if (this.#released) return;
     const s = this.#stream;
     // Spec section 4.6.9: releasing rejects the writer's ready
@@ -206,9 +208,10 @@ class WritableStreamDefaultWriter {
 class WritableStream {
   _sink = null;
   // A host stream's check on its caller (a socket answers only the request
-  // that opened it): an error for a caller it refuses, which the writer
-  // rejects with before the stream sees the call, so the stream stays the
-  // owner's.
+  // that opened it): an error for a caller it refuses, which every entry
+  // point (getWriter, close and abort, and the writer's write, close, abort
+  // and releaseLock) throws or rejects with before the stream sees the call,
+  // so the stream stays the owner's.
   _guard = null;
   _locked = false;
   _state = 'writable'; // writable|erroring|errored|closed
@@ -539,12 +542,16 @@ class WritableStream {
   }
 
   getWriter() {
+    const refused = this._guard?.();
+    if (refused) throw refused;
     return new WritableStreamDefaultWriter(this);
   }
 
   get locked() { return this._locked; }
 
   close() {
+    const refused = this._guard?.();
+    if (refused) return Promise.reject(refused);
     if (this._locked)
       return Promise.reject(new TypeError(
         "Cannot close a locked stream"));
@@ -552,6 +559,8 @@ class WritableStream {
   }
 
   abort(reason) {
+    const refused = this._guard?.();
+    if (refused) return Promise.reject(refused);
     if (this._locked)
       return Promise.reject(new TypeError(
         "Cannot abort a locked stream"));

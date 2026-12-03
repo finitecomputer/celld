@@ -467,3 +467,232 @@ fn a_socket_is_handed_over_once() {
         dev.output()
     );
 }
+
+/// A Box opens two TLS sockets, holding a reader and a writer of the first
+/// and nothing of the second, and waits while another request of the same
+/// object calls every entry point of both: once while they are still opening
+/// (the test's server holds the TLS handshake) and once they are open. Then
+/// it uses both itself.
+const GUARDED_WORKER: &str = r#"
+import { DurableObject } from "cloudflare:workers";
+import { connect } from "cloudflare:sockets";
+
+const te = new TextEncoder();
+const td = new TextDecoder();
+
+const attempt = async (f) => {
+  try { await f(); return "allowed"; } catch (e) { return "error: " + String(e && e.message || e); }
+};
+// A call that reached a stream waiting to open answers "pending".
+const bounded = (f) => Promise.race([
+  attempt(f),
+  new Promise((resolve) => setTimeout(() => resolve("pending"), 1000)),
+]);
+
+const echo = async (writer, reader, text) => {
+  await writer.write(te.encode(text));
+  let seen = "";
+  while (!seen.includes(text)) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    seen += td.decode(value);
+  }
+  return seen;
+};
+
+export class Box extends DurableObject {
+  async fetch(request) {
+    const url = new URL(request.url);
+    switch (url.pathname) {
+      case "/open": {
+        const at = { hostname: "localhost", port: Number(url.searchParams.get("port")) };
+        this.s1 = connect(at, { secureTransport: "on" });
+        this.s2 = connect(at, { secureTransport: "on" });
+        this.w1 = this.s1.writable.getWriter();
+        this.r1 = this.s1.readable.getReader();
+        this.released = new Promise((resolve) => { this.release = resolve; });
+        this.ready = true;
+        await this.released;
+        let s1, s2;
+        try { s1 = await echo(this.w1, this.r1, "own1|"); } catch (e) { s1 = "error: " + e.message; }
+        try {
+          s2 = await echo(this.s2.writable.getWriter(), this.s2.readable.getReader(), "own2|");
+        } catch (e) { s2 = "error: " + e.message; }
+        for (const socket of [this.s1, this.s2]) {
+          try { await socket.close(); } catch {}
+        }
+        return Response.json({ s1, s2 });
+      }
+      case "/ready":
+        return Response.json({ ready: this.ready === true });
+      case "/foreign": {
+        const open = url.searchParams.get("when") === "open";
+        if (open) await Promise.all([this.s1.opened, this.s2.opened]);
+        const { s1, s2, w1, r1 } = this;
+        const legs = {
+          write: () => w1.write(te.encode("stolen|")),
+          writerClose: () => w1.close(),
+          writerAbort: () => w1.abort(),
+          read: () => r1.read(),
+          readerCancel: () => r1.cancel(),
+          getReader: () => s2.readable.getReader(),
+          getWriter: () => s2.writable.getWriter(),
+          streamCancel: () => s2.readable.cancel(),
+          streamClose: () => s2.writable.close(),
+          streamAbort: () => s2.writable.abort(),
+          pipeTo: () => s2.readable.pipeTo(new WritableStream()),
+          startTls: () => s2.startTls(),
+          socketClose: () => s1.close(),
+          writerRelease: () => w1.releaseLock(),
+          readerRelease: () => r1.releaseLock(),
+        };
+        const out = {};
+        for (const [name, f] of Object.entries(legs)) out[name] = await bounded(f);
+        if (open) this.release();
+        return Response.json(out);
+      }
+    }
+    return new Response("where?", { status: 404 });
+  }
+}
+
+export default {
+  fetch(request, env) {
+    return env.BOX.getByName("box").fetch(request);
+  },
+};
+"#;
+
+/// A private CA and a `localhost` certificate it signed, as PEM for the node
+/// (`CELLD_EXTRA_CA_FILE`) and DER for the test's server.
+fn pki() -> (
+    String,
+    rustls::pki_types::CertificateDer<'static>,
+    rustls::pki_types::PrivateKeyDer<'static>,
+) {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose};
+    let ca_key = KeyPair::generate().unwrap();
+    let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+    let ca_pem = ca.self_signed(&ca_key).unwrap().pem();
+    let issuer = Issuer::new(ca, ca_key);
+    let leaf_key = KeyPair::generate().unwrap();
+    let leaf = CertificateParams::new(vec!["localhost".to_string()])
+        .unwrap()
+        .signed_by(&leaf_key, &issuer)
+        .unwrap();
+    (
+        ca_pem,
+        leaf.der().clone(),
+        rustls::pki_types::PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into()),
+    )
+}
+
+/// A TLS echo server that holds every handshake until the returned gate
+/// opens, so its clients stay opening; each connection's received bytes
+/// arrive on the channel when it ends.
+type Gate = Arc<(Mutex<bool>, std::sync::Condvar)>;
+
+fn serve_held_tls_echo(
+    leaf: rustls::pki_types::CertificateDer<'static>,
+    key: rustls::pki_types::PrivateKeyDer<'static>,
+) -> (u16, Gate, std::sync::mpsc::Receiver<String>) {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![leaf], key)
+        .unwrap();
+    let config = Arc::new(config);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let gate: Gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let (ended, received) = std::sync::mpsc::channel();
+    let held = gate.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            let (config, gate, ended) = (config.clone(), held.clone(), ended.clone());
+            std::thread::spawn(move || {
+                let (open, opened) = &*gate;
+                let mut open = open.lock().unwrap();
+                while !*open {
+                    open = opened.wait(open).unwrap();
+                }
+                drop(open);
+                let connection = rustls::ServerConnection::new(config).unwrap();
+                let mut tls = rustls::StreamOwned::new(connection, stream);
+                let mut sent = Vec::new();
+                let mut buffer = [0u8; 4096];
+                while let Ok(read) = tls.read(&mut buffer) {
+                    if read == 0 || tls.write_all(&buffer[..read]).is_err() || tls.flush().is_err()
+                    {
+                        break;
+                    }
+                    sent.extend_from_slice(&buffer[..read]);
+                }
+                let _ = ended.send(String::from_utf8_lossy(&sent).to_string());
+            });
+        }
+    });
+    (port, gate, received)
+}
+
+// Goal: another request of the object that opened two TLS sockets is
+// refused at every entry point of both sockets and their streams, while
+// they open and once they are open, and the opener then reads and writes on
+// both. The server receives the opener's bytes alone.
+#[test]
+fn a_tcp_socket_refuses_another_request_while_opening_and_open() {
+    let (ca_pem, leaf, key) = pki();
+    let (port, gate, received) = serve_held_tls_echo(leaf, key);
+    let dir = tempfile::tempdir().unwrap();
+    let ca = dir.path().join("ca.pem");
+    std::fs::write(&ca, ca_pem).unwrap();
+    let project = dir.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    loader_project(&project, GUARDED_WORKER, &["Box"]);
+    let dev = Arc::new(Dev::start_with(
+        &project,
+        &[("CELLD_EXTRA_CA_FILE", ca.to_str().unwrap())],
+    ));
+    let opener = {
+        let dev = dev.clone();
+        std::thread::spawn(move || dev.json(&format!("/open?port={port}")).0)
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while dev.json("/ready").0["ready"] != true {
+        assert!(Instant::now() < deadline, "never opened:\n{}", dev.output());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (opening, _) = dev.json("/foreign?when=opening");
+    {
+        let (open, opened) = &*gate;
+        *open.lock().unwrap() = true;
+        opened.notify_all();
+    }
+    let (open, _) = dev.json("/foreign?when=open");
+    let owner = opener.join().unwrap();
+    let refused = "error: Cannot perform I/O on behalf of a different request.";
+    for (when, legs) in [("opening", &opening), ("open", &open)] {
+        let legs = legs.as_object().unwrap();
+        assert_eq!(legs.len(), 15, "{when}: {legs:?}");
+        for (leg, outcome) in legs {
+            assert_eq!(outcome, refused, "{when} {leg}: {legs:?}\n{}", dev.output());
+        }
+    }
+    assert_eq!(
+        owner,
+        serde_json::json!({ "s1": "own1|", "s2": "own2|" }),
+        "{opening}\n{open}\n{}",
+        dev.output()
+    );
+    let mut sent = [
+        received.recv_timeout(Duration::from_secs(30)).unwrap(),
+        received.recv_timeout(Duration::from_secs(30)).unwrap(),
+    ];
+    sent.sort();
+    assert_eq!(sent, ["own1|", "own2|"], "{opening}\n{open}");
+}
