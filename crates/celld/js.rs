@@ -1,3 +1,4 @@
+// Modified by Ryuz Corp (Cello): an outbound fetch is bounded by its response head and an idle body, not a total deadline (cello d0e4168), adapted to this fork.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 // The raw V8 adapter and its child modules remain outside the Actor execution
@@ -9676,13 +9677,16 @@ fn op_fetch(
             finish(false, None, Some(error.clone()));
         })?;
         let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
-        // a timeout bounds a black-hole host: the future settles (Err) instead
-        // of parking run_loop forever — the hang the Drop guard can't catch.
+        // The budget bounds the request, not its answer's body: connect, a
+        // streamed request body, and the wait for the response head settle
+        // (Err) instead of parking run_loop forever, the hang the Drop guard
+        // can't catch. reqwest's own timeout is a total one, which cut a body
+        // still streaming at the budget (a model's answer, a download), so
+        // the body has its own bound: no bytes for `CELLD_HTTP_STREAM_IDLE_S`
+        // (`response_body_stream`; Cello's d0e4168).
         let fetch_timeout = crate::env_vars::positive_or("CELLD_FETCH_TIMEOUT_S", 120)
             .expect("validated CELLD_FETCH_TIMEOUT_S");
-        let mut rb = client
-            .request(m, &url)
-            .timeout(std::time::Duration::from_secs(fetch_timeout));
+        let mut rb = client.request(m, &url);
         // reqwest omits Content-Length for an empty Vec, which collapses the
         // wire representation of `Some([])` into the representation of
         // `None`. Install the zero length here unless the Worker supplied a
@@ -9717,14 +9721,23 @@ fn op_fetch(
         // connection, which is what tells the upstream to stop producing. After
         // this point the response body is a registered stream, and
         // `__http_stream_cancel` is what ends it.
+        let send = async move {
+            match crate::asyncrt::timeout(std::time::Duration::from_secs(fetch_timeout), rb.send())
+                .await
+            {
+                Ok(Ok(response)) => Ok(response),
+                Ok(Err(error)) => Err(fetch_request_error(&error)),
+                Err(_) => Err(format!("fetch: no response within {fetch_timeout} s")),
+            }
+        };
         let sent = match cancel {
             Some(cancel) => crate::asyncrt::select_biased! {
                 "a cancel that is ready wins a tie, so an aborted request never \
                  hands back a response and never leaves a body stream nobody reads";
                 _ = cancel => None,
-                result = rb.send() => Some(result),
+                result = send => Some(result),
             },
-            None => Some(rb.send().await),
+            None => Some(send.await),
         };
         let Some(sent) = sent else {
             let error = "fetch: the request was aborted".to_string();
@@ -9746,9 +9759,9 @@ fn op_fetch(
                         )
                     })
                     .collect::<Vec<_>>();
-                let Some(stream_id) =
-                    stream_service.register_source(HttpStreamSource::Response(resp))
-                else {
+                let Some(stream_id) = stream_service.register_source(HttpStreamSource::Stream(
+                    crate::http_streams::response_body_stream(resp),
+                )) else {
                     let error = format!("fetch: {HTTP_STREAM_REGISTRATION_CLOSED}");
                     finish(false, Some(status), Some(error.clone()));
                     return Err(error);
@@ -9759,8 +9772,7 @@ fn op_fetch(
                 })
                 .to_string())
             }
-            Err(e) => {
-                let error = fetch_request_error(&e);
+            Err(error) => {
                 finish(false, None, Some(error.clone()));
                 Err(error)
             }
