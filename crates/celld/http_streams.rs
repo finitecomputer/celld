@@ -1759,7 +1759,16 @@ pub(crate) fn encode_http_response(
     });
     if ws_target {
         let target = match response.websocket.as_ref() {
-            Some(HttpResponseWebSocket::Cell(target)) => Some(target),
+            Some(HttpResponseWebSocket::Cell(target)) => {
+                // The caller's script may join or return this socket once:
+                // it carries a token minted for this crossing. A parked
+                // cross-node upgrade has no socket here to hold one.
+                let mut target = target.clone();
+                if target.tunnel.is_none() {
+                    target.bind = crate::ws_registry::ws_mint_bind_token(&target);
+                }
+                Some(target)
+            }
             _ => None,
         };
         obj["wsTarget"] = serde_json::json!(target);

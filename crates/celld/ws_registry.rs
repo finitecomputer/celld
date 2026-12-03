@@ -1,16 +1,24 @@
+// Modified by Ryuz Corp (Cello): socket ids are random and answer only their owner, with single-use join tokens, adapted to this fork.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 //! The WebSocket registry: the sockets an instance holds, the frames waiting
 //! to leave, and the isolate-polled input queues. Engine-neutral; the V8 ops
 //! stay in `crate::js::websocket`, which re-exports every item at its old
 //! path.
+//!
+//! Script names a socket by its id, so ids are random and every socket has an
+//! owner the host records: the cell it belongs to (`WsMeta::scope`), or, for a
+//! Worker's socket, the request context that opened it
+//! (`WsPullEntry::owner`). The ops answer only that owner (`ws_owner`).
 use crate::asyncrt;
 use crate::engine_api::WsTarget;
+use crate::js::IoContext;
 use anyhow::Result;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::Weak;
 
 pub struct OutboundWsReq {
     pub scope: String,
@@ -426,18 +434,29 @@ mod input_queue_private {
 /// One socket's inbound queue. Shared so an op can await it without holding
 /// the registry lock; one isolate polls a given socket serially.
 type WsPullQueue = Arc<tokio::sync::Mutex<WsPullReceiver>>;
-type WsPullRegistry = std::sync::Mutex<HashMap<u64, WsPullQueue>>;
+
+/// An isolate-polled socket's queue, with the request context that opened it:
+/// the owner of a Worker's socket, which belongs to no cell. Held weakly, so
+/// ownership never keeps a request alive; a retired request owns nothing.
+pub(crate) struct WsPullEntry {
+    pub(crate) queue: WsPullQueue,
+    owner: Weak<IoContext>,
+}
+type WsPullRegistry = std::sync::Mutex<HashMap<u64, WsPullEntry>>;
 
 /// Inbound queues for isolate-polled sockets, keyed by wsId.
 pub(crate) fn ws_pull() -> Arc<WsPullRegistry> {
     asyncrt::services().websockets().pull.clone()
 }
 
-pub fn ws_pull_register(id: u64, rx: WsPullReceiver) {
-    ws_pull()
-        .lock()
-        .unwrap()
-        .insert(id, Arc::new(tokio::sync::Mutex::new(rx)));
+pub fn ws_pull_register(id: u64, rx: WsPullReceiver, owner: Weak<IoContext>) {
+    ws_pull().lock().unwrap().insert(
+        id,
+        WsPullEntry {
+            queue: Arc::new(tokio::sync::Mutex::new(rx)),
+            owner,
+        },
+    );
 }
 
 pub fn ws_pull_unregister(id: u64) {
@@ -514,6 +533,10 @@ pub struct WsMeta {
     /// facet accepted, dialed, or bound. `None` for a socket of an ordinary
     /// cell. `scope` then names the facet.
     pub facet: Option<FacetSocket>,
+    /// The single-use token that lets one caller join this socket or return
+    /// it: minted when a response carrying it crosses to the caller's script
+    /// (`ws_mint_bind_token`), spent by the join or the return.
+    pub bind_token: Option<u64>,
 }
 
 /// Where the events of a facet's socket go, and what proves their output.
@@ -585,7 +608,6 @@ impl WsRegistry {
 pub(crate) struct WebSocketService {
     registry: Arc<std::sync::Mutex<WsRegistry>>,
     regular_counts: Arc<std::sync::Mutex<HashMap<String, usize>>>,
-    next_id: AtomicU64,
     auto_responses: Arc<std::sync::Mutex<HashMap<String, (String, String)>>>,
     pull: Arc<WsPullRegistry>,
     flush: Arc<WsFlushState>,
@@ -596,7 +618,6 @@ impl Default for WebSocketService {
         Self {
             registry: Arc::new(std::sync::Mutex::new(WsRegistry::default())),
             regular_counts: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            next_id: AtomicU64::new(1),
             auto_responses: Arc::new(std::sync::Mutex::new(HashMap::new())),
             pull: Arc::new(std::sync::Mutex::new(HashMap::new())),
             flush: Arc::new(WsFlushState::default()),
@@ -745,11 +766,119 @@ pub fn ws_register_facet_for_test(
     ws_attach_facet(id, scope, facet);
 }
 
+/// A random socket number: nonzero, and below 2^53, so it is exact as the
+/// JavaScript number it crosses as.
+#[doc(hidden)]
+pub fn random_socket_number() -> u64 {
+    loop {
+        let mut bytes = [0_u8; 8];
+        getrandom::fill(&mut bytes).expect("the OS random source is available");
+        let id = u64::from_le_bytes(bytes) & ((1 << 53) - 1);
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
+/// A fresh socket id: random, so no script finds another's socket by counting.
 pub fn ws_next_id() -> u64 {
-    asyncrt::services()
-        .websockets()
-        .next_id
-        .fetch_add(1, Ordering::Relaxed)
+    loop {
+        let id = random_socket_number();
+        if !ws_id_registered(id) {
+            return id;
+        }
+    }
+}
+
+/// Whether anything holds `id`: a cell's record, an output, a Worker handoff,
+/// or an isolate-polled queue.
+pub(crate) fn ws_id_registered(id: u64) -> bool {
+    let registered = {
+        let registry = ws_registry();
+        let registry = registry.lock().unwrap();
+        registry.outputs.contains_key(&id)
+            || registry.metadata.contains_key(&id)
+            || registry.worker_handoffs.contains_key(&id)
+    };
+    registered || ws_pull().lock().unwrap().contains_key(&id)
+}
+
+/// Who may name a socket from script.
+pub(crate) enum WsOwner {
+    /// A cell's socket: its scope, which a cell woken from hibernation still
+    /// holds.
+    Cell(String),
+    /// A Worker's socket: the request context that opened it.
+    Request(Weak<IoContext>),
+}
+
+impl WsOwner {
+    /// Whether the running event, in the cell `cell` if any and the request
+    /// context `context`, is this owner.
+    pub(crate) fn is(&self, cell: Option<&str>, context: &Arc<IoContext>) -> bool {
+        match self {
+            WsOwner::Cell(scope) => cell == Some(scope.as_str()),
+            WsOwner::Request(owner) => owner
+                .upgrade()
+                .is_some_and(|owner| Arc::ptr_eq(&owner, context)),
+        }
+    }
+}
+
+/// The owner of `id`: the cell its record names, else the request that
+/// registered its queue. `None` for an id nothing holds, which the ops answer
+/// as they answer a closed socket.
+pub(crate) fn ws_owner(id: u64) -> Option<WsOwner> {
+    let scope = ws_registry()
+        .lock()
+        .unwrap()
+        .metadata
+        .get(&id)
+        .map(|meta| meta.scope.clone())
+        .filter(|scope| !scope.is_empty());
+    if let Some(scope) = scope {
+        return Some(WsOwner::Cell(scope));
+    }
+    ws_pull()
+        .lock()
+        .unwrap()
+        .get(&id)
+        .map(|entry| WsOwner::Request(entry.owner.clone()))
+}
+
+/// Mint the single-use token for the local socket `target` names, as the
+/// response carrying it crosses to a caller's script. `None` for a socket
+/// this node holds no record of, which then can be neither joined nor
+/// returned.
+pub(crate) fn ws_mint_bind_token(target: &WsTarget) -> Option<u64> {
+    let token = random_socket_number();
+    let registry = ws_registry();
+    let mut registry = registry.lock().unwrap();
+    let meta = registry
+        .metadata
+        .get_mut(&target.id)
+        .filter(|meta| meta.scope == target.scope)?;
+    meta.bind_token = Some(token);
+    Some(token)
+}
+
+/// Spend `target`'s token: true only when it is the one minted for that
+/// socket, under that scope.
+pub(crate) fn ws_spend_bind_token(target: &WsTarget) -> bool {
+    let Some(token) = target.bind else {
+        return false;
+    };
+    let registry = ws_registry();
+    let mut registry = registry.lock().unwrap();
+    let Some(meta) = registry
+        .metadata
+        .get_mut(&target.id)
+        .filter(|meta| meta.scope == target.scope && meta.bind_token == Some(token))
+    else {
+        return false;
+    };
+    meta.bind_token = None;
+    true
 }
 pub fn ws_register(id: u64, tx: tokio::sync::mpsc::UnboundedSender<WsOut>) {
     ws_registry().lock().unwrap().register(id, tx);
@@ -775,6 +904,7 @@ pub(crate) fn ws_register_hibernatable_for_test(
             pending: Vec::new(),
             auto_response_at: None,
             facet: None,
+            bind_token: None,
         },
     );
 }
@@ -794,6 +924,7 @@ pub fn ws_register_outbound(id: u64, scope: &str, facet: Option<FacetSocket>) {
                 pending: Vec::new(),
                 auto_response_at: None,
                 facet,
+                bind_token: None,
             });
             true
         } else {
