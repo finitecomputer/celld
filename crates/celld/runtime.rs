@@ -2557,6 +2557,16 @@ async fn wake(ops: &mut Ops, entry: &mut js::InFlight, budget: Duration) -> Wake
                     None => continue,
                 }
             };
+            // fork: the cancellation is read on every pass, not only when the
+            // tick wins. Work that keeps finishing sooner than the tick, a
+            // short interval, would otherwise keep a lifecycle cancellation
+            // unseen for good: a node's stop, or an alarm's retired leftovers
+            // (`fire_alarm`).
+            if let Some(cancelled) = take_cancellation_wake(Some(request_id)) {
+                if matches!(cancelled, Wake::Cancelled { shutdown: true }) {
+                    return cancelled;
+                }
+            }
             let next = if ops.is_empty() {
                 asyncrt::sleep(CANCELLATION_TICK).await;
                 None
@@ -2572,11 +2582,6 @@ async fn wake(ops: &mut Ops, entry: &mut js::InFlight, budget: Duration) -> Wake
             };
             if let Some(next) = next {
                 return next;
-            }
-            if let Some(cancelled) = take_cancellation_wake(Some(request_id)) {
-                if matches!(cancelled, Wake::Cancelled { shutdown: true }) {
-                    return cancelled;
-                }
             }
             continue;
         };
