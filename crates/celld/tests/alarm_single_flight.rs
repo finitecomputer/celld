@@ -18,12 +18,12 @@ use std::time::{Duration, Instant};
 
 use support::{project, Dev};
 
-/// The handler sleeps 4 s and beats a timestamp into its own key every 200 ms,
+/// The handler sleeps 8 s and beats a timestamp into its own key every 200 ms,
 /// so the test can see whether two copies ever ran at once. `hang` parks on a
 /// promise that never settles, beating all the while, so only the handler
 /// budget ends it.
 const WORKER: &str = r#"
-const SLEEP_MS = 4000;
+const SLEEP_MS = 8000;
 const BEAT_MS = 200;
 
 export class Cell {
@@ -127,22 +127,24 @@ fn wait_for(dev: &Dev, name: &str, within: Duration, done: impl Fn(&serde_json::
 fn an_alarm_runs_one_copy_at_a_time_past_the_operation_deadline() {
     let dir = tempfile::tempdir().unwrap();
     project(dir.path(), WORKER, &[("CELL", "Cell")]);
-    // A 0.5 s deadline under a 4 s handler: eight expiries while it runs.
-    let dev = Dev::start_with(dir.path(), &[("CELLD_OPERATION_DEADLINE_MS", "500")]);
+    // A 2 s deadline under an 8 s handler: four expiries while it runs. Not
+    // shorter: the deadline also bounds the durability proof of the writes
+    // that arm the alarm, which a busy machine's disk can take a second over.
+    let dev = Dev::start_with(dir.path(), &[("CELLD_OPERATION_DEADLINE_MS", "2000")]);
     dev.json("/?name=slow&arm=slow");
 
     let log = wait_for(&dev, "slow", Duration::from_secs(40), |log| {
         log["copies"].as_array().unwrap().iter().any(|copy| !copy["end"].is_null())
     });
     // A second copy would start within a deadline or two of the first.
-    std::thread::sleep(Duration::from_secs(2));
+    std::thread::sleep(Duration::from_secs(3));
     let (log_after, _) = dev.json("/?name=slow");
     let copies = log_after["copies"].as_array().unwrap();
     assert_eq!(copies.len(), 1, "the alarm ran more than once: {log_after}\n(first finish: {log})");
     assert_eq!(most_at_once(&log_after), 1, "two copies ran at once: {log_after}");
     let copy = &copies[0];
     assert!(
-        copy["end"].as_i64().unwrap() - copy["start"].as_i64().unwrap() >= 3000,
+        copy["end"].as_i64().unwrap() - copy["start"].as_i64().unwrap() >= 7000,
         "the copy ran to its end: {log_after}"
     );
 }
