@@ -246,6 +246,7 @@ pub fn validate() -> anyhow::Result<()> {
         "CELLD_DEPLOY_POLL_S",
         "CELLD_FETCH_TIMEOUT_S",
         "CELLD_HANDLER_BUDGET_S",
+        "CELLD_HTTP_STREAM_IDLE_S",
         "CELLD_IDLE_EVICT_S",
         "CELLD_LOG_PIPELINE",
         "CELLD_LTX_COMPACTIONS",

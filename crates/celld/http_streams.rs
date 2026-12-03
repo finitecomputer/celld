@@ -1,3 +1,4 @@
+// Modified by Ryuz Corp (Cello): an outbound fetch is bounded by its response head and an idle body, not a total deadline (cello d0e4168), adapted to this fork.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 //! The HTTP stream registry: request and response bodies that cross the host
@@ -32,12 +33,24 @@ pub(crate) static NEXT_HTTP_STREAM_ID: AtomicU64 = AtomicU64::new(1);
 /// the value cannot match a plausible body.
 pub(crate) const HTTP_STREAM_DONE: &str = "__celld_http_stream_end__";
 pub(crate) const HTTP_STREAM_IDLE_TIMEOUT_MS: u64 = 60_000;
+
+/// fork: [`HTTP_STREAM_IDLE_TIMEOUT_MS`] as the node's configuration sets it,
+/// `CELLD_HTTP_STREAM_IDLE_S` (seconds, default 60, validated at start), as
+/// in Cello's d0e4168. Read once: a stream read consults it on every chunk.
+static STREAM_IDLE_TIMEOUT_MS: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+    crate::env_vars::positive_or("CELLD_HTTP_STREAM_IDLE_S", HTTP_STREAM_IDLE_TIMEOUT_MS / 1_000)
+        .expect("validated CELLD_HTTP_STREAM_IDLE_S")
+        .saturating_mul(1_000)
+});
+
+pub(crate) fn http_stream_idle_timeout_ms() -> u64 {
+    *STREAM_IDLE_TIMEOUT_MS
+}
 pub(crate) const HTTP_STREAM_REGISTRATION_CLOSED: &str = "the HTTP stream service is closed";
 pub(crate) const HTTP_TEE_BRANCH_CAPACITY: usize = 16;
 const RESPONSE_STREAM_CONSUMER_CANCELED: &str = "response stream consumer canceled";
 const RESPONSE_STREAM_CLOSE_IN_PROGRESS: &str = "response stream close is already in progress";
 pub(crate) enum HttpStreamSource {
-    Response(reqwest::Response),
     Receiver(tokio::sync::mpsc::Receiver<Result<Vec<u8>, String>>),
     Stream(HttpChunkStream),
 }
@@ -476,7 +489,7 @@ impl HttpStreamService {
     fn expired_error(stream_id: u64) -> String {
         format!(
             "HTTP stream {stream_id} expired after {} seconds of inactivity",
-            HTTP_STREAM_IDLE_TIMEOUT_MS / 1_000
+            http_stream_idle_timeout_ms() / 1_000
         )
     }
 
@@ -631,7 +644,7 @@ impl HttpStreamService {
                     &mut drain,
                 );
                 let generation = Self::next_sequence(&mut state.next_generation);
-                let deadline_ms = now_ms.saturating_add(HTTP_STREAM_IDLE_TIMEOUT_MS);
+                let deadline_ms = now_ms.saturating_add(http_stream_idle_timeout_ms());
                 state.sources.insert(
                     stream_id,
                     HttpStreamEntry::new(generation, deadline_ms, candidate_source.take().unwrap()),
@@ -889,7 +902,7 @@ impl HttpStreamService {
                         if let Some(now_ms) = now_ms {
                             let entry = state.sources.get_mut(&lease.stream_id).unwrap();
                             entry.source = HttpStreamSourceSlot::Available(source.take().unwrap());
-                            entry.deadline_ms = now_ms.saturating_add(HTTP_STREAM_IDLE_TIMEOUT_MS);
+                            entry.deadline_ms = now_ms.saturating_add(http_stream_idle_timeout_ms());
                             Ok(Some(bytes))
                         } else {
                             Self::close_locked(&mut state, &mut drain);
@@ -971,7 +984,7 @@ impl HttpStreamService {
         let Some(now_ms) = self.owner.get().and_then(|owner| owner.mono_ms().ok()) else {
             return Err(HttpStreamTerminationReason::Cancelled);
         };
-        entry.deadline_ms = now_ms.saturating_add(HTTP_STREAM_IDLE_TIMEOUT_MS);
+        entry.deadline_ms = now_ms.saturating_add(http_stream_idle_timeout_ms());
         Ok(())
     }
 
@@ -1146,7 +1159,7 @@ impl HttpStreamService {
                     }
                 }
                 if let Some(now_ms) = now_ms {
-                    entry.deadline_ms = now_ms.saturating_add(HTTP_STREAM_IDLE_TIMEOUT_MS);
+                    entry.deadline_ms = now_ms.saturating_add(http_stream_idle_timeout_ms());
                 }
                 if remove_writer {
                     removed_writer = state.response_writers.remove(&stream_id);
@@ -1840,11 +1853,6 @@ pub(crate) async fn next_http_stream_chunk(
     source: &mut HttpStreamSource,
 ) -> Result<Option<Vec<u8>>, String> {
     match source {
-        HttpStreamSource::Response(response) => response
-            .chunk()
-            .await
-            .map(|chunk| chunk.map(|bytes| bytes.to_vec()))
-            .map_err(|error| format!("response stream: {error}")),
         HttpStreamSource::Receiver(receiver) => match receiver.recv().await {
             Some(Ok(bytes)) => Ok(Some(bytes)),
             Some(Err(error)) => Err(error),
@@ -1962,15 +1970,41 @@ pub(crate) async fn response_stream_close(
     Ok(())
 }
 
+/// fork: an upstream `fetch()` response body that ends once it receives no
+/// bytes for `CELLD_HTTP_STREAM_IDLE_S`, instead of parking its reader (a
+/// Worker turn, a tee pump, a host transfer) on a peer that went silent.
+/// Every chunk starts a new window, so a live stream is never cut. The bound
+/// is on the body itself because a read parked on the socket holds its
+/// registry entry, and the registry expires only entries no one holds. Before
+/// this, `CELLD_FETCH_TIMEOUT_S` bounded the whole fetch, body included, and
+/// cut a stream still sending (Cello's d0e4168, ryuzcorp/cello#136).
+pub(crate) fn response_body_stream(response: reqwest::Response) -> HttpChunkStream {
+    let chunks: HttpChunkStream = Box::pin(response.bytes_stream().map(|chunk| {
+        chunk
+            .map(|bytes| bytes.to_vec())
+            .map_err(|error| format!("response stream: {error}"))
+    }));
+    Box::pin(futures_util::stream::unfold(Some(chunks), |chunks| async move {
+        let mut chunks = chunks?;
+        let idle_ms = http_stream_idle_timeout_ms();
+        match asyncrt::timeout(std::time::Duration::from_millis(idle_ms), chunks.next()).await {
+            Ok(Some(chunk)) => Some((chunk, Some(chunks))),
+            Ok(None) => None,
+            Err(_) => Some((
+                Err(format!(
+                    "response stream: no bytes for {} seconds",
+                    idle_ms / 1_000
+                )),
+                None,
+            )),
+        }
+    }))
+}
+
 /// Move a host response source into a directly-polled stream. No pump task is
 /// needed: the eventual HTTP or JS consumer supplies the backpressure.
 fn http_chunk_stream(source: HttpStreamSource) -> HttpChunkStream {
     match source {
-        HttpStreamSource::Response(response) => Box::pin(response.bytes_stream().map(|chunk| {
-            chunk
-                .map(|bytes| bytes.to_vec())
-                .map_err(|error| format!("response stream: {error}"))
-        })),
         HttpStreamSource::Receiver(receiver) => {
             Box::pin(tokio_stream::wrappers::ReceiverStream::new(receiver))
         }

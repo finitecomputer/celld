@@ -73,6 +73,151 @@ pub enum WsOut {
     Close(u16, String),
 }
 
+impl WsOut {
+    /// The bytes this frame holds while it waits to be sent, its payload and a
+    /// frame's own cost, so that empty frames can't queue without bound.
+    fn held_bytes(&self) -> usize {
+        const FRAME_BYTES: usize = 64;
+        FRAME_BYTES.saturating_add(match self {
+            WsOut::Text(text) => text.len(),
+            WsOut::Binary(data) => data.len(),
+            WsOut::Close(_, reason) => reason.len(),
+        })
+    }
+}
+
+/// fork: the most one socket's unsent frames may hold, the size of the
+/// largest message a socket takes (`WS_MESSAGE_MAX_BYTES`). A peer that stops
+/// reading would otherwise keep every frame its object sends in this
+/// process's memory. Past it the socket ends with 1011 (`WsSender::send`), as
+/// in Cello (ryuzcorp/cello#83). An empty queue always takes one frame, so a
+/// message the socket could carry is never refused for its size alone.
+pub const WS_SEND_QUEUE_MAX_BYTES: usize = 32 << 20;
+
+/// fork: the largest message a socket takes from its peer, Cloudflare's
+/// limit for a WebSocket message. Fragments are joined into one message, so
+/// without a cap a peer could send one message as large as it liked
+/// (Cello's 1916b99, ryuzcorp/cello#85).
+pub const WS_MESSAGE_MAX_BYTES: usize = 32 << 20;
+
+/// The reason a socket ends with when its peer stopped reading.
+pub const WS_SEND_QUEUE_FULL: &str = "WebSocket send queue over its 32 MiB cap";
+
+/// One socket's outbound frames: a sender for the registry and a receiver for
+/// the task that writes them, bounded by the bytes they hold
+/// (`WS_SEND_QUEUE_MAX_BYTES`).
+pub fn ws_send_queue() -> (WsSender, WsReceiver) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let queue = Arc::new(WsQueue::default());
+    (
+        WsSender {
+            tx,
+            queue: queue.clone(),
+        },
+        WsReceiver { rx, queue },
+    )
+}
+
+#[derive(Default)]
+struct WsQueue {
+    held: std::sync::atomic::AtomicUsize,
+    full: std::sync::atomic::AtomicBool,
+    filled: tokio::sync::Notify,
+}
+
+/// The registry's end of a socket's outbound frames.
+pub struct WsSender {
+    tx: tokio::sync::mpsc::UnboundedSender<WsOut>,
+    queue: Arc<WsQueue>,
+}
+
+impl WsSender {
+    /// Queue `out`, unless the frames still unsent would pass
+    /// `WS_SEND_QUEUE_MAX_BYTES`. Then the queue is full for good: the frame
+    /// and every later one are dropped, and the writing task ends the socket
+    /// with 1011 (`WsReceiver::full`).
+    fn send(&self, out: WsOut) {
+        if self.queue.full.load(Ordering::Acquire) {
+            return;
+        }
+        let bytes = out.held_bytes();
+        let held = self.queue.held.fetch_add(bytes, Ordering::AcqRel);
+        if held > 0 && held.saturating_add(bytes) > WS_SEND_QUEUE_MAX_BYTES {
+            self.queue.held.fetch_sub(bytes, Ordering::AcqRel);
+            self.queue.full.store(true, Ordering::Release);
+            self.queue.filled.notify_one();
+            tracing::warn!(held, "a WebSocket's peer stopped reading; its send queue is full");
+            return;
+        }
+        if self.tx.send(out).is_err() {
+            self.queue.held.fetch_sub(bytes, Ordering::AcqRel);
+        }
+    }
+}
+
+/// The writing task's end of a socket's outbound frames.
+pub struct WsReceiver {
+    rx: tokio::sync::mpsc::UnboundedReceiver<WsOut>,
+    queue: Arc<WsQueue>,
+}
+
+impl WsReceiver {
+    /// The next frame to write. `None` once every sender is gone, or once the
+    /// queue is full: a full queue is a socket that ends, not one that
+    /// drains.
+    pub async fn recv(&mut self) -> Option<WsOut> {
+        if self.queue.full.load(Ordering::Acquire) {
+            return None;
+        }
+        let out = self.rx.recv().await?;
+        self.queue.held.fetch_sub(out.held_bytes(), Ordering::AcqRel);
+        Some(out)
+    }
+
+    /// A frame already queued, without waiting; `None` once the queue is full.
+    pub fn try_recv(&mut self) -> Option<WsOut> {
+        if self.queue.full.load(Ordering::Acquire) {
+            return None;
+        }
+        let out = self.rx.try_recv().ok()?;
+        self.queue.held.fetch_sub(out.held_bytes(), Ordering::AcqRel);
+        Some(out)
+    }
+
+    /// Whether the queue filled (`WsSender::send`).
+    pub fn is_full(&self) -> bool {
+        self.queue.full.load(Ordering::Acquire)
+    }
+
+    /// A watch on this queue filling, held apart from the receiver, so a task
+    /// can wait on it while the receiver is lent to the writer.
+    pub fn watch_full(&self) -> WsFull {
+        WsFull {
+            queue: self.queue.clone(),
+        }
+    }
+}
+
+/// A watch on one socket's send queue filling (`WsReceiver::watch_full`).
+pub struct WsFull {
+    queue: Arc<WsQueue>,
+}
+
+impl WsFull {
+    /// Whether the queue filled.
+    pub fn is_full(&self) -> bool {
+        self.queue.full.load(Ordering::Acquire)
+    }
+
+    /// Resolves once the queue is full. Cancel-safe: a full queue stays full,
+    /// and a fill that came before the wait leaves its permit.
+    pub async fn wait(&self) {
+        while !self.queue.full.load(Ordering::Acquire) {
+            self.queue.filled.notified().await;
+        }
+    }
+}
+
 /// Outbound frames together with any positions already reserved in their sockets.
 /// Captured sends reserve positions inside the isolate, before a later RPC can
 /// send. The reservation travels through the handler and Actor gate with the
@@ -571,16 +716,16 @@ pub struct FacetSocket {
 #[derive(Default)]
 #[doc(hidden)]
 pub struct WsRegistry {
-    pub(crate) outputs: HashMap<u64, tokio::sync::mpsc::UnboundedSender<WsOut>>,
+    pub(crate) outputs: HashMap<u64, WsSender>,
     pub metadata: HashMap<u64, WsMeta>,
     pub(crate) worker_handoffs: HashMap<u64, WsPullSender>,
 }
 impl WsRegistry {
     #[doc(hidden)]
-    pub fn register(&mut self, id: u64, tx: tokio::sync::mpsc::UnboundedSender<WsOut>) {
+    pub fn register(&mut self, id: u64, tx: WsSender) {
         if let Some(meta) = self.metadata.get_mut(&id) {
             for pending in meta.pending.drain(..) {
-                let _ = tx.send(pending);
+                tx.send(pending);
             }
         }
         self.outputs.insert(id, tx);
@@ -595,7 +740,7 @@ impl WsRegistry {
     pub fn emit(&mut self, id: u64, out: WsOut) {
         if let Some(tx) = self.outputs.get(&id) {
             tracing::debug!(ws_id = id, "queued outbound WebSocket frame");
-            let _ = tx.send(out);
+            tx.send(out);
         } else if let Some(meta) = self.metadata.get_mut(&id) {
             tracing::debug!(ws_id = id, "buffered pre-upgrade WebSocket frame");
             meta.pending.push(out);
@@ -774,7 +919,7 @@ pub fn ws_register_facet_for_test(
     id: u64,
     scope: &str,
     facet: FacetSocket,
-    tx: tokio::sync::mpsc::UnboundedSender<WsOut>,
+    tx: WsSender,
 ) {
     ws_register_hibernatable_for_test(id, scope, tx);
     ws_attach_facet(id, scope, facet);
@@ -953,7 +1098,7 @@ pub(crate) fn ws_spend_bind_token(target: &WsTarget, receiver: &Arc<IoContext>) 
 pub fn ws_forget_tunnel(parked: u64) {
     ws_tunnel_tokens().lock().unwrap().remove(&parked);
 }
-pub fn ws_register(id: u64, tx: tokio::sync::mpsc::UnboundedSender<WsOut>) {
+pub fn ws_register(id: u64, tx: WsSender) {
     ws_registry().lock().unwrap().register(id, tx);
 }
 
@@ -962,7 +1107,7 @@ pub fn ws_register(id: u64, tx: tokio::sync::mpsc::UnboundedSender<WsOut>) {
 pub(crate) fn ws_register_hibernatable_for_test(
     id: u64,
     scope: &str,
-    tx: tokio::sync::mpsc::UnboundedSender<WsOut>,
+    tx: WsSender,
 ) {
     let registry = ws_registry();
     let mut registry = registry.lock().unwrap();
