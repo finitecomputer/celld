@@ -409,13 +409,22 @@ impl Services {
             if entry.len() > ALLOW_ENTRY_MAX_BYTES {
                 return Err(format!("an entry is longer than {ALLOW_ENTRY_MAX_BYTES} bytes"));
             }
-            let (host, port) = entry.rsplit_once(':').ok_or_else(not)?;
-            let port = port.parse::<u16>().ok().filter(|p| *p > 0 && !port.starts_with('+')).ok_or_else(not)?;
-            let host = match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
-                Some(v6) => v6.parse::<Ipv6Addr>().map_err(|_| not())?.to_string(),
-                None if host.parse::<Ipv4Addr>().is_ok() => host.to_string(),
-                None => {
-                    let name = name_of(host);
+            // read as a URL's authority is read, so an entry is spelled as
+            // the requests it must match are (`0x7f000001` is 127.0.0.1)
+            let (_, port_text) = entry.rsplit_once(':').ok_or_else(not)?;
+            if port_text.is_empty() || !port_text.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(not());
+            }
+            let url = reqwest::Url::parse(&format!("http://{entry}/")).map_err(|_| not())?;
+            let port = url.port().filter(|p| *p > 0).ok_or_else(not)?;
+            if !url.username().is_empty() || url.password().is_some() || url.path() != "/" {
+                return Err(not());
+            }
+            let host = match url.host().ok_or_else(not)? {
+                url::Host::Ipv4(ip) => ip.to_string(),
+                url::Host::Ipv6(ip) => ip.to_string(),
+                url::Host::Domain(d) => {
+                    let name = name_of(d);
                     if !valid_name(&name) {
                         return Err(not());
                     }
@@ -743,6 +752,10 @@ pub fn client(builder: reqwest::ClientBuilder) -> reqwest::Client {
         builder = builder.add_root_certificate(certificate);
     }
     let builder = if public_only() { builder.dns_resolver(Arc::new(PublicOnlyResolver)) } else { builder };
+    // fork: beside local services, a request dials the authority its URL
+    // names, which `literal_refused` checked: an inherited proxy would dial
+    // another, a listed host on a port it is not listed on among them
+    let builder = if public_only() && services().is_some() { builder.no_proxy() } else { builder };
     builder.build().expect("build an outbound HTTP client")
 }
 
@@ -1195,7 +1208,11 @@ pub(crate) mod tests {
         assert!(s.admits("127.0.0.1", 8792) && s.admits("[::1]", 9000));
         assert!(!s.admits("door.example.net", 8802) && s.names("door.example.net"));
         assert!(!s.names("127.0.0.2") && !s.names("other.example.net"));
-        for bad in ["door.example.net", "door.example.net:0", "door.example.net:+443", "door.example.net:70000", ":443", "*.example.net:443", "[::1:443", "a b:443"] {
+        // spelled as a URL spells it: a hex address is the address
+        let hex = Services::parse("0x7f000001:8080").unwrap();
+        assert_eq!(hex.entries, vec![("127.0.0.1".to_string(), 8080)]);
+        assert!(url_refused("127.0.0.1", 8080, Some(&hex)).is_none());
+        for bad in ["door.example.net", "door.example.net:0", "door.example.net:+443", "door.example.net:70000", ":443", "*.example.net:443", "[::1:443", "a b:443", "u@door.example.net:443", "door.example.net/x:443", "door.example.net:"] {
             let e = Services::parse(bad).unwrap_err();
             assert!(e.contains("host:port"), "{bad}: {e}");
         }

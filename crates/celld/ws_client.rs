@@ -151,7 +151,9 @@ pub async fn connect(
         }
     };
     let stream: Box<dyn Stream> = if tls {
-        let name = rustls::pki_types::ServerName::try_from(host.clone())
+        // an IPv6 literal's server name is the address, without the URL's brackets
+        let bare = host.trim_start_matches('[').trim_end_matches(']').to_string();
+        let name = rustls::pki_types::ServerName::try_from(bare)
             .map_err(|_| anyhow!("invalid TLS server name: {host}"))?;
         Box::new(
             tls_config()
