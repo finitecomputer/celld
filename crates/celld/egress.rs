@@ -382,6 +382,9 @@ pub fn validate() -> anyhow::Result<()> {
 
 /// The most services `CELLD_EGRESS_SERVICES` names.
 pub const SERVICES_MAX: usize = 32;
+/// The longest entry: a DNS name's most (253 bytes), a trailing dot, and
+/// `:65535`.
+pub const SERVICE_ENTRY_MAX_BYTES: usize = 253 + 1 + 6;
 
 /// The local services an operator opens beside public-only egress
 /// (`CELLD_EGRESS_SERVICES`), a comma-separated list of `host:port`: a host
@@ -406,8 +409,8 @@ impl Services {
         }
         for entry in entries {
             let not = || format!("{entry:?} is no host:port (a host name or an IP address, and a port from 1 to 65535)");
-            if entry.len() > ALLOW_ENTRY_MAX_BYTES {
-                return Err(format!("an entry is longer than {ALLOW_ENTRY_MAX_BYTES} bytes"));
+            if entry.len() > SERVICE_ENTRY_MAX_BYTES {
+                return Err(format!("an entry is longer than {SERVICE_ENTRY_MAX_BYTES} bytes"));
             }
             // read as a URL's authority is read, so an entry is spelled as
             // the requests it must match are (`0x7f000001` is 127.0.0.1)
@@ -416,7 +419,9 @@ impl Services {
                 return Err(not());
             }
             let url = reqwest::Url::parse(&format!("http://{entry}/")).map_err(|_| not())?;
-            let port = url.port().filter(|p| *p > 0).ok_or_else(not)?;
+            // the port was written (checked above): a scheme's default (80
+            // for this http:// reading) is still that port
+            let port = url.port_or_known_default().filter(|p| *p > 0).ok_or_else(not)?;
             if !url.username().is_empty() || url.password().is_some() || url.path() != "/" {
                 return Err(not());
             }
@@ -1208,6 +1213,13 @@ pub(crate) mod tests {
         assert!(s.admits("127.0.0.1", 8792) && s.admits("[::1]", 9000));
         assert!(!s.admits("door.example.net", 8802) && s.names("door.example.net"));
         assert!(!s.names("127.0.0.2") && !s.names("other.example.net"));
+        // port 80 is a port like any other, and a name at a DNS name's
+        // longest still fits with its port
+        assert_eq!(Services::parse("127.0.0.1:80").unwrap().entries, vec![("127.0.0.1".to_string(), 80)]);
+        let longest = format!("{}.{}.{}.{}", "a".repeat(63), "b".repeat(63), "c".repeat(63), "d".repeat(61));
+        assert_eq!(longest.len(), 253);
+        assert_eq!(Services::parse(&format!("{longest}:443")).unwrap().entries, vec![(longest.clone(), 443)]);
+        assert!(Services::parse(&format!("{longest}x.e:443")).is_err(), "past a DNS name's most");
         // spelled as a URL spells it: a hex address is the address
         let hex = Services::parse("0x7f000001:8080").unwrap();
         assert_eq!(hex.entries, vec![("127.0.0.1".to_string(), 8080)]);
