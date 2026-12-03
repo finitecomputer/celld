@@ -564,10 +564,12 @@ async fn local_websocket_pipe(
     }
     // fork: an end whose frames piled up past `WS_SEND_QUEUE_MAX_BYTES` ends
     // the pipe, and both ends hear it as the 1011 a client socket gets.
+    // The caller hears first: the cell's close handler may wait on work the
+    // caller starts from its own close.
     if from_caller.is_full() || from_cell.is_full() {
         let reason = celld::js::WS_SEND_QUEUE_FULL.to_string();
-        let _ = dispatch_ws_closed(&app, &socket, target.id, 1011, reason.clone(), false).await;
-        let _ = pull.send_close(1011, reason, false);
+        let _ = pull.send_close(1011, reason.clone(), false);
+        let _ = dispatch_ws_closed(&app, &socket, target.id, 1011, reason, false).await;
     }
     if let Some((code, reason)) = caller_close {
         let _ = dispatch_ws_closed(&app, &socket, target.id, code, reason.clone(), true).await;
