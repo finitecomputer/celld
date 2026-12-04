@@ -2826,6 +2826,32 @@ pub(crate) mod tests {
         }
     }
 
+    // fork (FIN-1077) Goal: the armed reap tries a leftover again, pass
+    // after pass, while its engine fails the destroy, and stops once it is
+    // seen gone.
+    #[test]
+    fn the_armed_reap_tries_again_until_its_leftover_is_gone() {
+        rt().block_on(async {
+            let fake = Arc::new(Fake::default());
+            let left = container_name("node-a", "Box:1");
+            fake.alive.lock().unwrap().insert(left.clone());
+            let engine = a_keeping_engine(&fake).await;
+            fake.removal_fails.store(true, Ordering::SeqCst);
+            engine.arm_leftover_reap(Duration::from_millis(10), Duration::from_millis(10));
+            // bounded: a few passes' time
+            asyncrt::sleep(Duration::from_millis(100)).await;
+            assert!(fake.alive.lock().unwrap().contains(&left), "its engine fails the destroy");
+            fake.removal_fails.store(false, Ordering::SeqCst);
+            // bounded: five seconds
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while fake.alive.lock().unwrap().contains(&left) && std::time::Instant::now() < deadline {
+                asyncrt::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(!fake.alive.lock().unwrap().contains(&left), "tried again: gone");
+            assert!(engine.leftovers.lock().unwrap().reaping.is_empty());
+        });
+    }
+
     // fork (FIN-1077) Goal: a leftover whose destroy is not seen to end (an
     // engine that failed it, the error dropped; or one that never answers)
     // is never said destroyed: it stays marked, its own object waits for
