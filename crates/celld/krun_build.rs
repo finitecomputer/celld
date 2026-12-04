@@ -423,7 +423,21 @@ impl Builder {
     /// on the session's turn, before its builder starts (`deploy`'s
     /// `resolve_declared` pulls first): the pull's own VM needs the engine's
     /// memory too.
+    ///
+    /// fork: a reference pinned by a digest that the engine lists by that
+    /// name is used as held, and not pulled. A digest names one content,
+    /// which no registry can change, and the engine starts a container
+    /// from the image it holds under that name (sandcastle's
+    /// `Engine::image`). Asking the registry anyway made every start of a
+    /// box depend on reaching it, so a box with its images on disk could
+    /// not start while the registry was unreachable (FIN-1063). A digest
+    /// the engine lacks is pulled, and so is a tag, which can move.
+    /// Docker's path pulls only what it lacks too (`deploy::docker_pull`).
     pub async fn pull(&mut self, reference: &str) -> anyhow::Result<String> {
+        if reference.contains('@') && self.held().await?.contains(reference) {
+            crate::note!("image {reference} held by the krun engine: not pulled");
+            return Ok(reference.to_string());
+        }
         if self.lock.is_none() {
             self.take_turn().await?;
         }
@@ -447,6 +461,13 @@ impl Builder {
             self.engine_pull(&pinned).await?;
             pinned
         };
+        // Held now, for the rest of the session: a second declaration of
+        // the same image needs no registry. Only into a listing already
+        // read, which a partial one would hide.
+        if let Some(held) = &mut self.held {
+            held.insert(pinned.clone());
+            held.insert(reference.to_string());
+        }
         crate::note!("image {reference} pulled by the krun engine: {pinned}");
         Ok(pinned)
     }
@@ -1113,5 +1134,129 @@ mod tests {
         assert!(e[2].contains("mount -t cgroup2 cgroup2 /sys/fs/cgroup"));
         assert!(e[2].contains(&format!("--oci-worker-gc-keepstorage={GC_RESERVED_MB},{GC_FREE_MB},{GC_MAX_MB}")));
         assert!(CACHE_DISK.ends_with(&format!("-{CACHE_GIB}g")), "a new size is a new disk");
+    }
+
+    /// A krun engine on a socket of its own. It lists `images` and records
+    /// each request. While its registry is unreachable it answers every
+    /// pull as the engine answered one while ghcr.io was blocked
+    /// (FIN-1063), 500 with a name lookup's failure; while reachable, 200
+    /// with the image's platform manifest digest.
+    struct FakeEngine {
+        dir: tempfile::TempDir,
+        seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        reachable: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl FakeEngine {
+        fn start(images: Value) -> Self {
+            let dir = tempfile::tempdir().expect("a temporary directory");
+            let listener = tokio::net::UnixListener::bind(dir.path().join("engine.sock")).expect("bind the engine's socket");
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let reachable = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (log, up) = (seen.clone(), reachable.clone());
+            // Bounded by the test's runtime, which ends with the test.
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let (images, log, up) = (images.clone(), log.clone(), up.clone());
+                    let service = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                        let (images, log, up) = (images.clone(), log.clone(), up.clone());
+                        async move {
+                            let (method, path) = (req.method().to_string(), req.uri().path().to_string());
+                            let body = http_body_util::BodyExt::collect(req.into_body()).await.map(|b| b.to_bytes()).unwrap_or_default();
+                            log.lock().expect("not poisoned").push(format!("{method} {path} {}", String::from_utf8_lossy(&body)));
+                            let (status, answer) = match (method.as_str(), path.as_str()) {
+                                ("GET", "/v1/images") => (200, images),
+                                ("POST", "/v1/images/pull") if up.load(std::sync::atomic::Ordering::SeqCst) => (200, json!({ "digest": PLATFORM })),
+                                ("POST", "/v1/images/pull") => (500, json!({ "error": "error sending request for url (https://ghcr.io/v2/): client error (Connect): dns error: failed to lookup address information: Temporary failure in name resolution" })),
+                                _ => (404, json!({ "error": "not found" })),
+                            };
+                            let answer = http_body_util::Full::new(bytes::Bytes::from(answer.to_string()));
+                            Ok::<_, std::convert::Infallible>(hyper::Response::builder().status(status).body(answer).expect("a response"))
+                        }
+                    });
+                    tokio::spawn(hyper::server::conn::http1::Builder::new().serve_connection(hyper_util::rt::TokioIo::new(stream), service));
+                }
+            });
+            Self { dir, seen, reachable }
+        }
+
+        fn socket(&self) -> PathBuf {
+            self.dir.path().join("engine.sock")
+        }
+
+        fn registry_reachable(&self, up: bool) {
+            self.reachable.store(up, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn pulls(&self) -> Vec<String> {
+            self.seen.lock().expect("not poisoned").iter().filter(|r| r.starts_with("POST /v1/images/pull ")).cloned().collect()
+        }
+    }
+
+    impl Drop for FakeEngine {
+        /// The session's lock file, which a pull's turn leaves.
+        fn drop(&mut self) {
+            // SAFETY: getuid reads the process's user and cannot fail.
+            let uid = unsafe { libc::getuid() };
+            let runtime = PathBuf::from(format!("/run/user/{uid}"));
+            let _ = std::fs::remove_file(lock_path(&engine_id(&self.socket()), uid, runtime.is_dir().then_some(runtime.as_path())));
+        }
+    }
+
+    const INDEX: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+    const PLATFORM: &str = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+    const MISSING: &str = "sha256:3333333333333333333333333333333333333333333333333333333333333333";
+
+    /// What a box's engine lists: the agents' image pulled by its
+    /// multi-platform index's digest, held by its platform manifest's
+    /// digest, and a tag of it.
+    fn held_images() -> Value {
+        json!([
+            { "reference": format!("ghcr.io/o/agent@{INDEX}"), "digest": PLATFORM },
+            { "reference": "ghcr.io/o/agent:latest", "digest": PLATFORM },
+        ])
+    }
+
+    // Goal: an image pinned by a digest the engine holds under that name
+    // starts the box with the registry unreachable: the engine is never
+    // asked to pull it (FIN-1063).
+    #[tokio::test]
+    async fn a_held_pin_is_used_without_the_registry() {
+        let engine = FakeEngine::start(held_images());
+        let mut builder = Builder::new(&engine.socket());
+        let reference = format!("ghcr.io/o/agent@{INDEX}");
+        let pinned = builder.pull(&reference).await.unwrap_or_else(|e| panic!("{reference} is held, yet: {e:#}"));
+        assert_eq!(pinned, reference, "a pinned reference is its own name");
+        assert_eq!(engine.pulls(), Vec::<String>::new(), "nothing pulled");
+    }
+
+    // Goal: a pin the engine lacks is pulled, and a tag is pulled even when
+    // the engine holds it, since a tag can move: each reaches the registry
+    // as before, and fails while it is unreachable.
+    #[tokio::test]
+    async fn a_missing_pin_or_a_tag_is_pulled() {
+        let engine = FakeEngine::start(held_images());
+        let mut builder = Builder::new(&engine.socket());
+        for reference in [format!("ghcr.io/o/agent@{MISSING}"), "ghcr.io/o/agent:latest".to_string()] {
+            let e = builder.pull(&reference).await.expect_err("the registry can't be reached");
+            assert!(format!("{e:#}").contains("failed to lookup address information"), "{reference}: {e:#}");
+            assert!(engine.pulls().last().is_some_and(|p| p.contains(&reference)), "{reference} pulled: {:?}", engine.pulls());
+        }
+        assert_eq!(engine.pulls().len(), 2);
+    }
+
+    // Goal: a pin pulled once in a session is held for the rest of it: a
+    // second declaration of the same image doesn't need the registry.
+    #[tokio::test]
+    async fn a_pin_pulled_once_is_held_for_the_session() {
+        let engine = FakeEngine::start(held_images());
+        let mut builder = Builder::new(&engine.socket());
+        let reference = format!("ghcr.io/o/agent@{MISSING}");
+        assert_eq!(builder.pull(&format!("ghcr.io/o/agent@{INDEX}")).await.expect("held"), format!("ghcr.io/o/agent@{INDEX}"));
+        engine.registry_reachable(true);
+        assert_eq!(builder.pull(&reference).await.expect("pulled"), reference);
+        engine.registry_reachable(false);
+        assert_eq!(builder.pull(&reference).await.unwrap_or_else(|e| panic!("pulled this session, yet: {e:#}")), reference);
+        assert_eq!(engine.pulls().len(), 1, "{:?}", engine.pulls());
     }
 }
