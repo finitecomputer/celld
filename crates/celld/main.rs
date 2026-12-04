@@ -4938,6 +4938,11 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             }
         }
     };
+    // fork (FIN-1077): a node that keeps its containers destroys none from
+    // here on (`ContainerEngine::stopping`)
+    if let Some(engine) = crate::container::engine_if_ready() {
+        engine.stopping();
+    }
     // This deadline starts at the stop signal and covers token acquisition,
     // request drain, ownership handoff, transport flush, and local durability
     // shutdown. Progress can extend only the inner stall deadline. The

@@ -666,6 +666,13 @@ pub struct ContainerEngine {
     leftovers: Mutex<Leftovers>,
     /// fork: a leftover's reap ended (`claim` waits for one under way).
     reaped: tokio::sync::Notify,
+    /// fork: whether this node's containers outlive its process
+    /// (`keep_containers`, as connected).
+    keep: bool,
+    /// fork: the node's stop began (`stopping`). A kept container's
+    /// inactivity window that ends from then on leaves it running for the
+    /// node's next process, when the node keeps its containers.
+    stopping: std::sync::atomic::AtomicBool,
 }
 
 /// fork: the containers a previous process of this node left, by name: those
@@ -1102,7 +1109,19 @@ impl ContainerEngine {
             cells: Mutex::new(HashMap::new()),
             leftovers: Mutex::new(leftovers),
             reaped: tokio::sync::Notify::new(),
+            keep,
+            stopping: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// fork (FIN-1077): the node's stop began (SIGINT, SIGTERM or a
+    /// shutdown request, as `main` leaves its serving loop). A node that
+    /// keeps its containers destroys none of them from now on: a kept
+    /// container's inactivity window that ends during the stop's handoff
+    /// leaves it for the next process, whose object adopts it or whose
+    /// leftovers' reap ends it.
+    pub fn stopping(&self) {
+        self.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// fork: the reap of the leftovers no object claims within `grace`,
@@ -1154,7 +1173,9 @@ impl ContainerEngine {
             }
             let ended = asyncrt::timeout(wait, async {
                 self.backend.remove(&name).await;
-                matches!(self.backend.running(&name).await, Ok(None))
+                // gone from the node's list, stopped ones too: a container
+                // only stopped (Docker's kill, its delete failed) still is
+                matches!(self.backend.containers(&self.node).await, Ok(list) if !list.contains(&name))
             })
             .await
             .unwrap_or(false);
@@ -1796,6 +1817,11 @@ impl ContainerEngine {
                 let cell_ = cell.clone();
                 let sweeper = asyncrt::spawn(async move {
                     asyncrt::sleep(window).await;
+                    // fork: a node that keeps its containers leaves this one
+                    // for its next process once its stop began (`stopping`)
+                    if engine.keep && engine.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+                        return;
+                    }
                     engine.forget(&cell_).await;
                 });
                 if let Some(previous) = cell.state.lock().unwrap().sweeper.replace(sweeper) {
@@ -2084,6 +2110,10 @@ pub(crate) mod tests {
         /// Whether a removal leaves the container running (an engine that
         /// failed it, its error dropped, as krun's `remove` does).
         removal_fails: AtomicBool,
+        /// Whether a removal only stops the container, which stays listed
+        /// (Docker's kill, its delete then failed, the error dropped).
+        removal_stops_only: AtomicBool,
+        stopped: Mutex<BTreeSet<String>>,
         /// Whether `reap` was asked.
         reaped: AtomicBool,
     }
@@ -2124,7 +2154,8 @@ pub(crate) mod tests {
             Ok(())
         }
         async fn containers(&self, _: &str) -> anyhow::Result<Vec<String>> {
-            Ok(self.alive.lock().unwrap().iter().cloned().collect())
+            let alive = self.alive.lock().unwrap().clone();
+            Ok(alive.union(&self.stopped.lock().unwrap()).cloned().collect())
         }
         async fn prepare(&self) -> anyhow::Result<()> {
             Ok(())
@@ -2160,8 +2191,15 @@ pub(crate) mod tests {
             if self.removal_fails.load(Ordering::SeqCst) {
                 return;
             }
+            if self.removal_stops_only.load(Ordering::SeqCst) {
+                if self.alive.lock().unwrap().remove(name) {
+                    self.stopped.lock().unwrap().insert(name.to_string());
+                }
+                return;
+            }
             self.removed.lock().unwrap().push(name.to_string());
             self.alive.lock().unwrap().remove(name);
+            self.stopped.lock().unwrap().remove(name);
         }
         async fn exec(&self, _: &str, _: &ExecParams) -> anyhow::Result<ExecStarted> {
             let seen = self.installed.lock().unwrap().iter().map(|r| r.target.clone()).collect();
@@ -2824,6 +2862,53 @@ pub(crate) mod tests {
             assert_eq!(crate::runtime::container_release(&mode, false), clean, "starting clean");
             assert_eq!(crate::runtime::container_release(&mode, true), Release::Keep, "keeping");
         }
+    }
+
+    // fork (FIN-1077) Goal: once its node's stop began, a node that keeps
+    // its containers destroys none: a kept container whose object's
+    // inactivity window ends during the stop's handoff is left for the next
+    // process to adopt. Before the stop, and on a node that starts clean,
+    // the window still ends it, as its object asked.
+    #[test]
+    fn a_keeping_node_destroys_nothing_once_its_stop_began() {
+        rt().block_on(async {
+            for (keep, stopping, kept) in [(true, true, true), (true, false, false), (false, true, false)] {
+                let fake = Arc::new(Fake::default());
+                let mine = container_name("node-a", "Box:1");
+                fake.alive.lock().unwrap().insert(mine.clone());
+                let engine = if keep { a_keeping_engine(&fake).await } else { an_engine(&fake).await };
+                let cell = engine.attach_with("Box:1", box_spec()).await.unwrap();
+                assert!(cell.running(), "adopted");
+                cell.set_inactivity(Duration::from_millis(10));
+                if stopping {
+                    engine.stopping();
+                }
+                engine.release("Box:1", Release::Keep).await;
+                // bounded: twenty of its windows
+                asyncrt::sleep(Duration::from_millis(200)).await;
+                assert_eq!(fake.alive.lock().unwrap().contains(&mine), kept, "keeping {keep}, its stop begun {stopping}");
+            }
+        });
+    }
+
+    // fork (FIN-1077) Goal: a leftover its engine only stopped (Docker's
+    // kill, its delete then failed, the error dropped) is never said
+    // destroyed: still listed, it stays marked, and the next pass deletes it.
+    #[test]
+    fn a_leftover_only_stopped_is_tried_again() {
+        rt().block_on(async {
+            let fake = Arc::new(Fake::default());
+            let left = container_name("node-a", "Box:1");
+            fake.alive.lock().unwrap().insert(left.clone());
+            let engine = a_keeping_engine(&fake).await;
+            fake.removal_stops_only.store(true, Ordering::SeqCst);
+            assert_eq!(engine.reap_unclaimed(Duration::from_secs(5)).await, 0, "stopped, still listed");
+            assert!(fake.stopped.lock().unwrap().contains(&left));
+            assert!(engine.leftovers.lock().unwrap().reaping.contains(&left), "still marked");
+            fake.removal_stops_only.store(false, Ordering::SeqCst);
+            assert_eq!(engine.reap_unclaimed(Duration::from_secs(5)).await, 1, "deleted");
+            assert!(engine.leftovers.lock().unwrap().reaping.is_empty());
+        });
     }
 
     // fork (FIN-1077) Goal: the armed reap tries a leftover again, pass
