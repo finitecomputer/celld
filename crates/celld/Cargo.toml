@@ -1,6 +1,10 @@
 [package]
 name = "celld"
-version = "0.6.3"
+# The fork's own version: the upstream release it builds on, then
+# `-fc.<n>`, counting this fork's releases on it. release.yml drafts the
+# release `v<version>`, and a self-hosted box's release records it
+# (`celld --version`).
+version = "0.6.3-fc.1"
 edition = "2021"
 rust-version = "1.94.1"
 license = "Apache-2.0"
