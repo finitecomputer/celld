@@ -2928,8 +2928,8 @@ pub(crate) mod tests {
             assert!(fake.alive.lock().unwrap().contains(&left), "its engine fails the destroy");
             fake.removal_fails.store(false, Ordering::SeqCst);
             // bounded: five seconds
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while fake.alive.lock().unwrap().contains(&left) && std::time::Instant::now() < deadline {
+            let deadline = asyncrt::mono_ms() + 5_000;
+            while fake.alive.lock().unwrap().contains(&left) && asyncrt::mono_ms() < deadline {
                 asyncrt::sleep(Duration::from_millis(10)).await;
             }
             assert!(!fake.alive.lock().unwrap().contains(&left), "tried again: gone");
@@ -2991,9 +2991,9 @@ pub(crate) mod tests {
             engine.leftovers.lock().unwrap().unclaimed.insert("celld-x-never".into());
             fake.removal.hold();
             fake.removal.open.send_replace(false);
-            let t0 = std::time::Instant::now();
+            let t0 = asyncrt::mono_ms();
             assert_eq!(engine.reap_unclaimed(Duration::from_millis(100)).await, 0, "a destroy past its wait");
-            assert!(t0.elapsed() < Duration::from_secs(3), "ended at its wait");
+            assert!(asyncrt::mono_ms() - t0 < 3_000, "ended at its wait");
             assert!(engine.leftovers.lock().unwrap().reaping.contains("celld-x-never"));
         });
     }
