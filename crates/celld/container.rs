@@ -2672,7 +2672,7 @@ pub(crate) mod tests {
             fake.launch.hold();
             let starting = {
                 let (engine, cell) = (engine.clone(), cell.clone());
-                tokio::spawn(async move {
+                asyncrt::spawn(async move {
                     let run = cell.begin_run();
                     engine.start(&cell, run, start_img()).await
                 })
@@ -2703,15 +2703,20 @@ pub(crate) mod tests {
             fake.removal.hold();
             let reaping = {
                 let engine = engine.clone();
-                tokio::spawn(async move { engine.reap_unclaimed().await })
+                asyncrt::spawn(async move { engine.reap_unclaimed().await })
             };
             fake.removal.reached().await;
+            let attached = Arc::new(AtomicBool::new(false));
             let attaching = {
-                let engine = engine.clone();
-                tokio::spawn(async move { engine.attach_with("Box:1", box_spec()).await })
+                let (engine, attached) = (engine.clone(), attached.clone());
+                asyncrt::spawn(async move {
+                    let cell = engine.attach_with("Box:1", box_spec()).await;
+                    attached.store(true, Ordering::SeqCst);
+                    cell
+                })
             };
             asyncrt::sleep(Duration::from_millis(100)).await;
-            assert!(!attaching.is_finished(), "its attach waits for the reap of its name");
+            assert!(!attached.load(Ordering::SeqCst), "its attach waits for the reap of its name");
             fake.removal.open();
             assert_eq!(reaping.await.unwrap(), 1);
             let cell = attaching.await.unwrap().unwrap();
