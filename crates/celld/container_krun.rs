@@ -194,6 +194,23 @@ impl Backend for KrunBackend {
         "krun"
     }
 
+    async fn containers(&self, node: &str) -> anyhow::Result<Vec<String>> {
+        let list = self
+            .api
+            .expect("GET", "/v1/containers", None, "list containers")
+            .await?
+            .json()?;
+        let prefix = node_prefix(node);
+        Ok(list
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.get("name").and_then(Value::as_str))
+            .filter(|name| name.starts_with(&prefix))
+            .map(str::to_string)
+            .collect())
+    }
+
     async fn reap(&self, node: &str) -> anyhow::Result<()> {
         let list = self
             .api
