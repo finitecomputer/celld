@@ -1407,15 +1407,7 @@ impl RuntimeManager {
         // the streams this answers again, with any that opened before.
         self.facets.stopping(cell, epoch);
         if let Some(engine) = crate::container::engine_if_ready() {
-            // Only an idle eviction keeps the cell on this node, so only it
-            // keeps the container: the next activation here reconnects.
-            let release = match &mode {
-                StopMode::Evict {
-                    preserve_local: true,
-                    ..
-                } => crate::container::Release::Keep,
-                _ => crate::container::Release::Destroy,
-            };
+            let release = container_release(&mode, crate::container::keep_containers());
             engine.release(cell, release).await;
         }
         let mut stopped = Vec::new();
@@ -3676,5 +3668,21 @@ fn install_container_specs(generation: &Generation) {
     }
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         handle.spawn(crate::container::prewarm());
+    }
+}
+
+/// What becomes of a cell's container as the cell stops on this node
+/// (`stop_cell`). Only an idle eviction keeps the cell on this node, so only
+/// it keeps the container: the next activation here reconnects. fork
+/// (FIN-1077): a node that keeps its containers (`keep_containers`) keeps
+/// it whatever the stop (its handoff as the node stops, which SIGINT and
+/// SIGTERM begin, a rebase, a discard): its object adopts it again, here
+/// or in the node's next process, and one nobody adopts is reaped by name.
+/// A container its object destroys is destroyed by the object, never here.
+pub(crate) fn container_release(mode: &StopMode, keep: bool) -> crate::container::Release {
+    match mode {
+        StopMode::Evict { preserve_local: true, .. } => crate::container::Release::Keep,
+        _ if keep => crate::container::Release::Keep,
+        _ => crate::container::Release::Destroy,
     }
 }
