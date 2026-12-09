@@ -329,6 +329,34 @@ impl Backend for DockerBackend {
         "Docker"
     }
 
+    async fn containers(&self, node: &str) -> anyhow::Result<Vec<String>> {
+        let filters = json!({ "label": [format!("celld.node={node}")] }).to_string();
+        let reply = self
+            .docker
+            .expect(
+                "GET",
+                &format!(
+                    "/containers/json?all=true&filters={}",
+                    percent_encoding::utf8_percent_encode(
+                        &filters,
+                        percent_encoding::NON_ALPHANUMERIC
+                    )
+                ),
+                None,
+                "list containers",
+            )
+            .await?;
+        let list = reply.json()?;
+        // Docker names a container `/<name>`, and answers to `<name>`
+        Ok(list
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.get("Names")?.as_array()?.first()?.as_str())
+            .map(|name| name.trim_start_matches('/').to_string())
+            .collect())
+    }
+
     async fn reap(&self, node: &str) -> anyhow::Result<()> {
         let filters = json!({ "label": [format!("celld.node={node}")] }).to_string();
         let reply = self

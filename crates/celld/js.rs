@@ -1,3 +1,5 @@
+// Modified by Ryuz Corp (Cello): an outbound fetch is bounded by its response head and an idle body, not a total deadline (cello d0e4168), adapted to this fork.
+// Modified by Ryuz Corp (Cello): loaded Workers answer only the isolate that loaded them, adapted to this fork.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 // The raw V8 adapter and its child modules remain outside the Actor execution
@@ -1910,10 +1912,21 @@ enum WorkerOrigin {
 
 /// fork: `CELLD_DYNAMIC_LOCKDOWN=1` takes from loaded workers the powers a
 /// tenant does not need and the host cannot meter: code generation from
-/// strings and `Atomics.wait` (docs/hardening.md, H3 in fragment-next).
+/// strings or wasm bytes, and `Atomics.wait` (docs/hardening.md, H3 in
+/// fragment-next).
 fn dynamic_lockdown() -> bool {
     static LOCKDOWN: OnceLock<bool> = OnceLock::new();
     *LOCKDOWN.get_or_init(|| std::env::var("CELLD_DYNAMIC_LOCKDOWN").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// fork: V8 asks this before it compiles wasm in a locked-down loaded
+/// worker's isolate, and the answer is no, as workerd answers a Dynamic
+/// Worker.
+unsafe extern "C" fn refuse_wasm_code_generation(
+    _context: v8::Local<v8::Context>,
+    _source: v8::Local<v8::String>,
+) -> bool {
+    false
 }
 
 type ResourceLimits = crate::WorkerInvocationLimits;
@@ -1968,6 +1981,11 @@ pub struct WorkerConfig {
     origin: WorkerOrigin,
     do_classes: Vec<String>,
     bindings: Vec<(String, String)>,
+    /// fork: the Durable Object classes a binding of this script names in
+    /// another script (`script_name`), as (class, owning script). The
+    /// binding's ids derive from the owner's namespace key, so it reaches
+    /// the owner's objects; this script registers none of these classes.
+    cross_script_classes: Vec<(String, String)>,
     /// `r2_buckets`: (environment name, bucket name). The bucket name is
     /// the key space the binding owns inside the fleet bucket; see [[r2]].
     r2_bindings: Vec<(String, String)>,
@@ -2136,6 +2154,7 @@ impl WorkerConfig {
             origin: WorkerOrigin::Deployment,
             do_classes,
             bindings,
+            cross_script_classes: Vec::new(),
             r2_bindings,
             d1_bindings,
             kv_bindings,
@@ -2165,6 +2184,13 @@ impl WorkerConfig {
 
     pub fn with_containers(mut self, containers: Vec<crate::container::ContainerSpec>) -> Self {
         self.containers = containers;
+        self
+    }
+
+    /// fork: the classes this script binds from other scripts, as (class,
+    /// owning script); the generation has checked each owner declares its class.
+    pub fn with_cross_script_classes(mut self, classes: Vec<(String, String)>) -> Self {
+        self.cross_script_classes = classes;
         self
     }
 
@@ -2261,6 +2287,131 @@ impl WorkerConfig {
     pub fn with_stand_ins(mut self, stand_ins: Vec<(String, StandIn)>) -> Self {
         self.stand_ins = stand_ins;
         self
+    }
+
+    /// Whether this Worker may name `script`'s `entrypoint` as a service,
+    /// with `props`: its own script (`ctx.exports`, any entrypoint and
+    /// props), or a `services` binding it declares (no props). A loaded
+    /// Worker names no service by script: it calls the routes its parent
+    /// granted, by index (`granted_service`).
+    fn may_name_service(
+        &self,
+        script: &str,
+        entrypoint: Option<&str>,
+        props: &[u8],
+    ) -> Result<(), String> {
+        if self.origin == WorkerOrigin::Deployment {
+            if script == self.script_name {
+                return Ok(());
+            }
+            // A binding without an entrypoint reaches the default export,
+            // which an RPC call names as "default".
+            fn named(name: Option<&str>) -> Option<&str> {
+                name.filter(|name| *name != "default")
+            }
+            let declared = self.services.iter().any(|(_, target, declared)| {
+                target == script && named(declared.as_deref()) == named(entrypoint)
+            });
+            if declared && props.is_empty() {
+                return Ok(());
+            }
+        }
+        Err(format!(
+            "this Worker has no binding to the service {script:?}"
+        ))
+    }
+
+    /// Whether this Worker may address an object of `class`: one of its own
+    /// classes, or one a binding names in another script (`script_name`).
+    /// These are the classes it holds a namespace key for. A loaded Worker
+    /// holds none, and nothing hands it a stub it could call.
+    fn may_address_class(&self, class: &str) -> bool {
+        self.origin == WorkerOrigin::Deployment
+            && (self.do_classes.iter().any(|own| own == class)
+                || self
+                    .cross_script_classes
+                    .iter()
+                    .any(|(bound, _)| bound == class))
+    }
+}
+
+/// The host's record of who the running JavaScript is: the `WorkerConfig` its
+/// isolate was built from, with its origin, bindings and loader env. An op
+/// decides what a call may reach from this record and the executing event,
+/// never from an argument alone: an argument only chooses among what the
+/// record grants.
+fn isolate_config(scope: &mut v8::PinScope) -> Arc<WorkerConfig> {
+    scope
+        .get_slot::<Arc<WorkerConfig>>()
+        .expect("a Worker isolate carries its config")
+        .clone()
+}
+
+/// The service a call from this isolate reaches: (script, entrypoint, props).
+///
+/// A loaded Worker names one of the routes its parent granted, by index, and
+/// the script, entrypoint and props are the host's copy of that route: no
+/// JavaScript in the loaded isolate can change what the call reaches or the
+/// `ctx.props` its target reads. A deployment's script names its service,
+/// which must be its own or one it declares (`may_name_service`).
+fn granted_service(
+    scope: &mut v8::PinScope,
+    target: v8::Local<v8::Value>,
+    entrypoint: Option<String>,
+    props: Vec<u8>,
+) -> Result<(String, Option<String>, Vec<u8>), String> {
+    let config = isolate_config(scope);
+    if config.origin == WorkerOrigin::Dynamic {
+        let index = target
+            .is_number()
+            .then(|| target.number_value(scope))
+            .flatten()
+            .filter(|index| index.fract() == 0.0 && *index >= 0.0);
+        let route = index
+            .and_then(|index| config.loader_env.as_ref()?.routes.get(index as usize))
+            .ok_or_else(|| "this Worker was granted no such service".to_string())?;
+        return Ok((
+            route.script.clone(),
+            route.entrypoint.clone(),
+            route.props.clone(),
+        ));
+    }
+    let script = target.to_rust_string_lossy(scope);
+    config.may_name_service(&script, entrypoint.as_deref(), &props)?;
+    Ok((script, entrypoint, props))
+}
+
+/// Whether `cell` is the object the running event runs: the only scope an op
+/// may act for when it touches a cell's own resources (its container, its
+/// facets), whatever scope JavaScript passed.
+fn running_cell_is(scope: &mut v8::PinScope, cell: &str) -> bool {
+    // A promise reaction whose own event has retired has no cell to act for:
+    // `event_context` would lend it the event driving this turn, which can be
+    // another cell's, so it is refused (`reaction_or_current_context`).
+    reaction_or_current_context(scope)
+        .is_some_and(|context| current_cell_event(&context).is_some_and(|frame| frame.storage == cell))
+}
+
+/// Refuse a facet op for a parent other than the running object: its facets'
+/// storage lives under the parent, so the parent comes from the event.
+fn require_facet_parent(scope: &mut v8::PinScope, parent: &str) -> Result<(), String> {
+    if running_cell_is(scope, parent) {
+        Ok(())
+    } else {
+        Err("facets belong to the running Durable Object".to_string())
+    }
+}
+
+/// Refuse a Durable Object call whose class the calling isolate holds no
+/// namespace for. The cell scope is `<class>:<id>`.
+fn may_call_object(scope: &mut v8::PinScope, cell: &str) -> Result<(), String> {
+    let class = cell.split_once(':').map_or(cell, |(class, _)| class);
+    if isolate_config(scope).may_address_class(class) {
+        Ok(())
+    } else {
+        Err(format!(
+            "this Worker has no binding to the Durable Object class {class:?}"
+        ))
     }
 }
 
@@ -2610,6 +2761,9 @@ struct ActorRuntimeState {
     resource_limits: Option<ResourceLimits>,
     tail_reporting: bool,
     script_name: String,
+    /// fork: whether this isolate's Cache API keeps anything (`cache_api`):
+    /// a deployed script's does, a Dynamic Worker's never.
+    cache_api: bool,
     event_hooks: OnceLock<EventHooks>,
     /// See [`internals`].
     internals: OnceLock<v8::Global<v8::Object>>,
@@ -3470,10 +3624,17 @@ pub struct InFlight {
     /// request stays in flight until it settles, as the single-request loop
     /// keeps driving it.
     background: Option<v8::Global<v8::Promise>>,
-    /// A successfully completed Durable Object event keeps every referenced
-    /// native operation alive. Workerd does not require `waitUntil` for this
-    /// I/O, so dropping these operations loses detached timers and subrequests.
-    completed_cell_event: bool,
+    /// A Durable Object event that completed successfully, or whose caller
+    /// hung up, keeps every referenced native operation alive. Workerd does
+    /// not require `waitUntil` for this I/O: an actor's work is the object's,
+    /// not the request's, and runs on until the actor shuts down. Dropping
+    /// these operations loses detached timers and subrequests, and a handler
+    /// whose caller hung up stops at its next await.
+    keeps_cell_io: bool,
+    /// A Durable Object handler whose caller hung up and that has not
+    /// settled: the handler budget still bounds it (`remaining`), as it bounds
+    /// one whose caller waits, and its ops go when it runs out (`time_out`).
+    hung_up: bool,
     /// Ops this request is waiting on, so a completion can be attributed to
     /// the request whose context must be current while its continuation runs.
     ops: std::collections::HashSet<u64>,
@@ -3530,14 +3691,14 @@ impl InFlight {
                 reply.fail_with_arm_gates(anyhow!(error), self.context.take_arm_gates());
             return;
         }
-        self.completed_cell_event = self.scope.is_some();
+        self.keeps_cell_io = self.scope.is_some();
         let (background, gated_reply) = match reply {
             Answer::Fetch(reply) => {
                 // A value the decoder refuses is a failure in the turn like a
                 // throw is, so it carries the same positions.
                 let read = self.gate_positions().and_then(|positions| {
                     let (write_position, observed_position) = positions;
-                    read_response(tc, value)
+                    read_response(tc, value, self.scope.as_deref(), &self.context)
                         .map(|mut response| {
                             response.write_position = write_position;
                             response.observed_position = observed_position;
@@ -3872,19 +4033,24 @@ impl InFlight {
         }
     }
 
-    /// How long this handler may still run, or `None` once it has answered.
+    /// How long this handler may still run, or `None` once it has answered
+    /// (or, its caller gone, once it has settled).
     ///
     /// The budget bounds the *response*, not the request: `waitUntil` work
     /// continues after the client has been served and is not charged for the
     /// time the handler already spent.
     pub fn remaining(&self, budget: Duration) -> Option<Duration> {
-        self.reply
-            .is_some()
+        (self.reply.is_some() || self.hung_up)
             .then(|| budget.saturating_sub(self.started.elapsed()))
     }
 
-    /// Give up on a handler that will not settle.
+    /// Give up on a handler that will not settle. One whose caller hung up
+    /// keeps its ops no longer, so they go as a waited-on handler's do.
     pub fn time_out(&mut self, budget: Duration) {
+        if self.hung_up {
+            self.hung_up = false;
+            self.keeps_cell_io = false;
+        }
         self.fail(anyhow!("handler exceeded {}s budget", budget.as_secs()));
     }
 
@@ -3916,14 +4082,17 @@ impl InFlight {
     /// this one (`watch_handler_settlement`). Asking clears it, so a driver
     /// polls once for each settlement rather than spinning.
     pub(crate) fn take_settled_unanswered(&mut self) -> bool {
-        self.context.take_handler_settled() && self.reply.is_some()
+        // a hung-up handler has no reply, but its settling still ends its
+        // budget (`settle`), so its driver looks too
+        self.context.take_handler_settled() && (self.reply.is_some() || self.hung_up)
     }
 
     /// Whether a native operation can still resume JavaScript for this event.
     ///
     /// A detached reply gate is host work. It cannot keep handler operations
     /// alive after the handler ends. A successfully completed Durable Object
-    /// event keeps its pending I/O without `waitUntil`, as Workerd does. An
+    /// event keeps its pending I/O without `waitUntil`, as Workerd does, and
+    /// so does one whose caller hung up (`keeps_cell_io`). An
     /// operation that owns the event's `IoContext` and a block that holds or
     /// is queued to take a cell's input gate can also continue. The block
     /// belongs to the object, not to the client: it runs to completion as
@@ -3932,7 +4101,7 @@ impl InFlight {
     /// awaited, and the gate stayed shut for every later event (#733).
     pub(crate) fn keeps_native_ops(&self) -> bool {
         self.reply.is_some()
-            || self.completed_cell_event
+            || self.keeps_cell_io
             || !self.io_context_ops.is_empty()
             || self.keeps_native_ops_after_disconnect()
     }
@@ -4808,7 +4977,8 @@ fn begin<'s>(
                 reply: Some(Answer::Fetch(reply)),
                 gated_reply: None,
                 background: None,
-                completed_cell_event: false,
+                keeps_cell_io: false,
+                hung_up: false,
                 ops: std::collections::HashSet::new(),
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
@@ -4902,7 +5072,8 @@ fn begin_entrypoint_rpc(
                 reply: Some(Answer::Rpc(reply)),
                 gated_reply: None,
                 background: None,
-                completed_cell_event: false,
+                keeps_cell_io: false,
+                hung_up: false,
                 ops: std::collections::HashSet::new(),
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
@@ -5141,7 +5312,8 @@ fn begin_queue(
                 reply: Some(Answer::Queue(reply)),
                 gated_reply: None,
                 background: None,
-                completed_cell_event: false,
+                keeps_cell_io: false,
+                hung_up: false,
                 ops: std::collections::HashSet::new(),
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
@@ -5377,7 +5549,8 @@ fn start_cell_event<'s>(
                 reply: Some(answer),
                 gated_reply: None,
                 background: None,
-                completed_cell_event: false,
+                keeps_cell_io: false,
+                hung_up: false,
                 ops: std::collections::HashSet::new(),
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
@@ -5432,7 +5605,8 @@ fn start_cell_event<'s>(
                     reply: None,
                     gated_reply,
                     background,
-                    completed_cell_event: false,
+                    keeps_cell_io: false,
+                    hung_up: false,
                     ops: std::collections::HashSet::new(),
                     io_context_ops: std::collections::HashSet::new(),
                     unrefed_ops: std::collections::HashSet::new(),
@@ -5864,15 +6038,24 @@ fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, shutdown: bool) {
         // paths retire the same work.
         entry.retire_background_for_shutdown();
     }
-    // A cancelled handler with no waitUntil work has nothing left to drive.
-    // Drop its host ops now, so their guards cancel routed work. Explicit
-    // waitUntil work keeps its ops and continues after the client disconnects.
+    // A Durable Object's handler runs on after its caller hangs up, as
+    // workerd's does: its `request.signal` has fired, and its answer reaches
+    // no one, but the timers and calls it awaits are the object's
+    // (`keeps_cell_io`). Not at shutdown: the object leaves the process.
+    if !shutdown && entry.scope.is_some() {
+        entry.keeps_cell_io = true;
+        entry.hung_up = true;
+    }
+    // A cancelled stateless handler with no waitUntil work has nothing left
+    // to drive. Drop its host ops now, so their guards cancel routed work.
+    // Explicit waitUntil work keeps its ops and continues after the client
+    // disconnects.
     //
     // So does a handler that holds or awaits the cell's input gate, or whose
     // cross-entry block can still use an operation started by this event.
     // Not at shutdown: nothing will run the block to its end, so its gate is
     // given up instead.
-    if shutdown || !entry.keeps_native_ops_after_disconnect() {
+    if shutdown || !(entry.keeps_cell_io || entry.keeps_native_ops_after_disconnect()) {
         entry.abandon();
     }
 }
@@ -5880,6 +6063,11 @@ fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, shutdown: bool) {
 /// Answer a request whose handler promise has settled, and retire its
 /// `waitUntil` work once that settles too.
 fn settle(tc: &mut v8::PinScope, entry: &mut InFlight) {
+    // A handler whose caller hung up has ended: what it left running is the
+    // object's, as a completed handler's is, past the handler budget.
+    if entry.hung_up && !matches!(v8::Local::new(tc, &entry.promise).state(), v8::PromiseState::Pending) {
+        entry.hung_up = false;
+    }
     if entry.reply.is_some() {
         let promise = v8::Local::new(tc, &entry.promise);
         match promise.state() {
@@ -6062,6 +6250,7 @@ impl Worker {
             resource_limits: config.resource_limits,
             tail_reporting: config.tail_reporting,
             script_name: script_name.to_string(),
+            cache_api: config.origin == WorkerOrigin::Deployment,
             ..Default::default()
         });
         let heap_limit_state = Arc::new(HeapLimitState {
@@ -6080,6 +6269,8 @@ impl Worker {
         isolate.set_slot(Arc::new(ModuleRegistry::default()));
         isolate.set_slot(loader_owner.clone());
         isolate.set_slot(crate::generation::GenerationTag(config.generation));
+        // The host's record of who this isolate is (`isolate_config`).
+        isolate.set_slot(config.clone());
         // Retains the config so `/bundle` can project it later. Nothing is
         // walked or copied here: a worker that never reads its own bundle pays
         // only this `Arc` clone.
@@ -6119,10 +6310,14 @@ impl Worker {
             module
                 .instantiate_module(scope, resolve_external)
                 .ok_or_else(|| anyhow!("instantiate: {}", exc!(scope)))?;
-            // fork: nor compile code from strings (`eval`, `new Function`):
-            // it runs what it was loaded with. Set before its first line runs.
+            // fork: nor compile code from strings (`eval`, `new Function`),
+            // nor wasm from bytes (`WebAssembly.compile`, `new
+            // WebAssembly.Module`): it runs what it was loaded with. Set
+            // before its first line runs, and after its declared wasm modules
+            // compiled above.
             if config.origin == WorkerOrigin::Dynamic && dynamic_lockdown() {
                 context.set_allow_generation_from_strings(false);
+                scope.set_allow_wasm_code_generation_callback(refuse_wasm_code_generation);
             }
             let ev = match module.evaluate(scope) {
                 Some(value) => value,
@@ -6191,7 +6386,7 @@ impl Worker {
                     .ok_or_else(|| anyhow!("DO class {cn} not exported"))?;
                 register_class(scope, cn, cls)?;
             }
-            inject_namespace_keys(scope, script_name, do_classes)?;
+            inject_namespace_keys(scope, script_name, do_classes, &config.cross_script_classes)?;
             inject_crons(scope, &config.crons)?;
             inject_workflows(scope, script_name, &config.workflow_bindings)?;
             inject_containers(scope, &config.containers)?;
@@ -7110,6 +7305,9 @@ ops! { OP_NAMES, install_op_functions,
         "__structured_clone" => storage_ops::op_structured_clone,
         "__op_fetch" => op_fetch,
         "__secret_get" => op_secret_get,
+        "__cache_put" => op_cache_put,
+        "__cache_match" => op_cache_match,
+        "__cache_delete" => op_cache_delete,
         "__r2_head" => r2_ops::op_r2_head,
         "__r2_get" => r2_ops::op_r2_get,
         "__r2_put" => r2_ops::op_r2_put,
@@ -7244,6 +7442,122 @@ fn op_kv_blob(
     rv.set(promise_for(scope, id));
 }
 
+/// fork: the Cache API key of a call from this isolate: its script, the
+/// cache (`null` for `caches.default`), and the URL (the shim strips its
+/// fragment). `None` for a Dynamic Worker, whose cache keeps nothing.
+fn cache_key(scope: &mut v8::PinScope, args: &v8::FunctionCallbackArguments) -> Option<crate::cache_api::Key> {
+    let state = actor_runtime_state(scope);
+    if !state.cache_api {
+        return None;
+    }
+    let cache = args.get(0);
+    let cache = (!cache.is_null_or_undefined()).then(|| cache.to_rust_string_lossy(scope));
+    Some(crate::cache_api::Key {
+        script: state.script_name.clone(),
+        cache,
+        url: args.get(1).to_rust_string_lossy(scope),
+    })
+}
+
+/// fork: `__cache_put(cache, url, status, statusText, headersJson, body)`:
+/// `cache.put()` after the shim's checks. Keeps the response as long as
+/// Cloudflare's rules say (`cache_api::keep_for`), or not at all; answers
+/// whether it was kept.
+fn op_cache_put(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let Some(key) = cache_key(scope, &args) else {
+        rv.set(v8::Boolean::new(scope, false).into());
+        return;
+    };
+    let status = args.get(2).uint32_value(scope).unwrap_or(0).min(u16::MAX as u32) as u16;
+    let status_text = args.get(3).to_rust_string_lossy(scope);
+    let headers: Vec<(String, String)> =
+        match serde_json::from_str(&args.get(4).to_rust_string_lossy(scope)) {
+            Ok(headers) => headers,
+            Err(error) => return loader_throw(scope, &format!("cache: the headers are not a name/value list: {error}")),
+        };
+    let Some(body) = view_bytes(args.get(5)) else {
+        return loader_throw(scope, "cache: the body is not a typed array");
+    };
+    // both clocks read before the lock: a wait for it spends no lifetime
+    let (wall, now) = (crate::asyncrt::wall_ms(), crate::asyncrt::mono_ms());
+    let kept = match crate::cache_api::keep_for(status, &headers, wall) {
+        crate::cache_api::Keep::For { ttl_ms, headers, age_s } => {
+            let stored = crate::cache_api::Stored { status, status_text, headers, body };
+            let mut store = crate::cache_api::node().lock().expect("cache store lock poisoned");
+            store.put(key, stored, ttl_ms, age_s, now)
+        }
+        // a put that keeps nothing still replaces what the URL held, but a
+        // 304's says the stored representation holds
+        crate::cache_api::Keep::Not(why) => {
+            if why.replaces() {
+                let mut store = crate::cache_api::node().lock().expect("cache store lock poisoned");
+                store.delete(&key, now);
+            }
+            false
+        }
+    };
+    rv.set(v8::Boolean::new(scope, kept).into());
+}
+
+/// fork: `__cache_match(cache, url)`: `[status, statusText, headersJson,
+/// body]` of the response the cache keeps for it, or `undefined`.
+fn op_cache_match(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let Some(key) = cache_key(scope, &args) else {
+        return;
+    };
+    let found = {
+        let mut store = crate::cache_api::node().lock().expect("cache store lock poisoned");
+        // read under the lock: an entry that expired while this waited for it
+        // is not answered
+        store.get(&key, crate::asyncrt::mono_ms())
+    };
+    let Some(crate::cache_api::Hit { stored, age_s }) = found else {
+        return;
+    };
+    // a response that arrived with an `Age` leaves with its age now
+    let headers: Vec<(&str, std::borrow::Cow<str>)> = stored
+        .headers
+        .iter()
+        .map(|(name, value)| match age_s {
+            Some(age) if name.eq_ignore_ascii_case("age") => (name.as_str(), age.to_string().into()),
+            _ => (name.as_str(), value.as_str().into()),
+        })
+        .collect();
+    let headers = serde_json::to_string(&headers).expect("headers serialize");
+    let values = [
+        v8::Integer::new_from_unsigned(scope, u32::from(stored.status)).into(),
+        v8::String::new(scope, &stored.status_text).unwrap().into(),
+        v8::String::new(scope, &headers).unwrap().into(),
+        bytes_value(scope, stored.body.clone()),
+    ];
+    rv.set(v8::Array::new_with_elements(scope, &values).into());
+}
+
+/// fork: `__cache_delete(cache, url)`: whether the cache kept a response
+/// for it; it keeps none after.
+fn op_cache_delete(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let deleted = match cache_key(scope, &args) {
+        Some(key) => crate::cache_api::node()
+            .lock()
+            .expect("cache store lock poisoned")
+            .delete(&key, crate::asyncrt::mono_ms()),
+        None => false,
+    };
+    rv.set(v8::Boolean::new(scope, deleted).into());
+}
+
 /// Create a JS promise for an async op `id` and return it to JS.
 /// fork: `__secret_get(secretName)`, a `secrets_store_secrets` binding's
 /// `get()`. Resolves to `{"value"}`, or to `{"code", "message"}` saying why
@@ -7352,7 +7666,8 @@ fn op_queue_policy(
 /// `{status, body, headers}` string the harness turns back into a Response.
 /// `__svc_rpc(script, entrypoint, pathJson, argsSc, propsSc)` ->
 /// Promise<Uint8Array>; arguments, props, and the result are structured-clone
-/// bytes.
+/// bytes. A loaded Worker passes its route's index as `script`, and the
+/// host's route supplies script, entrypoint and props (`granted_service`).
 /// The application generation the calling isolate was built for, from the
 /// slot `load_config` installs. Zero for an isolate built outside any
 /// generation, which the runtime resolves as the current one.
@@ -7372,8 +7687,14 @@ fn op_svc_rpc(
     if let Err(error) = context.charge_subrequest() {
         return loader_throw(scope, &error);
     }
-    let script = args.get(0).to_rust_string_lossy(scope);
     let entrypoint = args.get(1).to_rust_string_lossy(scope);
+    let props = view_bytes(args.get(4)).unwrap_or_default();
+    let (script, entrypoint, props) =
+        match granted_service(scope, args.get(0), Some(entrypoint), props) {
+            Ok(service) => service,
+            Err(error) => return loader_throw(scope, &error),
+        };
+    let entrypoint = entrypoint.unwrap_or_else(|| "default".to_string());
     let path = match serde_json::from_str(&args.get(2).to_rust_string_lossy(scope)) {
         Ok(path) => path,
         Err(error) => return loader_throw(scope, &format!("service RPC path is invalid: {error}")),
@@ -7387,7 +7708,6 @@ fn op_svc_rpc(
             args: view_bytes(call_args).unwrap_or_default(),
         }
     };
-    let props = view_bytes(args.get(4)).unwrap_or_default();
     let (tx, rx) = tokio::sync::oneshot::channel();
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Service);
     let request = SvcRpcReq {
@@ -7410,7 +7730,8 @@ fn op_svc_rpc(
 }
 
 /// `__svc_call(script, url, method, body, headersJson, streamId, entrypoint,
-/// propsSc)` -> Promise<json>.
+/// propsSc)` -> Promise<json>. `script` is a loaded Worker's route index, as
+/// for `__svc_rpc`.
 /// The service-binding equivalent of `__do_call`: no scope to resolve and no
 /// cancellation token, just a handoff to the target script's pool.
 fn op_svc_call(
@@ -7438,18 +7759,19 @@ fn op_svc_call_impl(
     if let Err(error) = event_context(scope).charge_subrequest() {
         return loader_throw(scope, &error);
     }
-    let script = args.get(0).to_rust_string_lossy(scope);
     let url = args.get(1).to_rust_string_lossy(scope);
     let method = args.get(2).to_rust_string_lossy(scope);
     let stream_arg = args.get(5);
     let entrypoint_arg = args.get(6);
-    let props = view_bytes(args.get(7)).unwrap_or_default();
     let entrypoint = entrypoint_arg
         .is_string()
-        .then(|| crate::WorkerFetchEntrypoint {
-            name: entrypoint_arg.to_rust_string_lossy(scope),
-            props,
-        });
+        .then(|| entrypoint_arg.to_rust_string_lossy(scope));
+    let props = view_bytes(args.get(7)).unwrap_or_default();
+    let (script, entrypoint, props) = match granted_service(scope, args.get(0), entrypoint, props) {
+        Ok(service) => service,
+        Err(error) => return loader_throw(scope, &error),
+    };
+    let entrypoint = entrypoint.map(|name| crate::WorkerFetchEntrypoint { name, props });
     let body = if stream_arg.is_number() {
         RequestBody::Stream(stream_arg.number_value(scope).unwrap_or(0.0) as u64)
     } else {
@@ -7515,11 +7837,13 @@ fn op_svc_call_impl(
         reply: tx,
     };
     let stream_service = http_stream_service();
+    // A socket in the reply is handed to this request alone (`ws_mint_bind_token`).
+    let receiver = Arc::downgrade(&event_context(scope));
     let id = asyncrt::enqueue(async move {
         let mut cancel_guard = cancel_guard;
         gated_channel_send(gate, &SVC_CALL_TX, request, "no service binding channel").await?;
         let result = match rx.await {
-            Ok(Ok(response)) => encode_http_response(response, true, &stream_service),
+            Ok(Ok(response)) => encode_http_response(response, Some(&receiver), &stream_service),
             Ok(Err(error)) => Err(format!("{error}")),
             Err(error) => Err(format!("service dropped: {error}")),
         };
@@ -7621,12 +7945,42 @@ pub struct LoaderEntry {
 
 type LoaderRegistry = HashMap<u64, LoaderEntry>;
 static LOADER_REGISTRY: OnceLock<std::sync::Mutex<LoaderRegistry>> = OnceLock::new();
-static LOADER_NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static LOADER_NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
 
 #[doc(hidden)]
 pub fn loader_registry() -> &'static std::sync::Mutex<LoaderRegistry> {
     LOADER_REGISTRY.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// A fresh loaded Worker id: random, so no code finds another isolate's
+/// loaded Worker by counting; nonzero (zero is `OWN_SCRIPT_LOADER`); and
+/// below 2^53, so it is exact as a JavaScript number.
+fn fresh_loader_id(registry: &LoaderRegistry) -> Result<u64, String> {
+    loop {
+        let mut bytes = [0_u8; 8];
+        getrandom::fill(&mut bytes)
+            .map_err(|_| "worker loader: secure random generation failed".to_string())?;
+        let id = u64::from_le_bytes(bytes) & ((1 << 53) - 1);
+        if id != OWN_SCRIPT_LOADER && !registry.contains_key(&id) {
+            return Ok(id);
+        }
+    }
+}
+
+/// The load state of loaded Worker `id`, only for the isolate that loaded
+/// it; an id another isolate loaded answers as an unknown one. Cells of one
+/// script share an isolate and its JavaScript, so the isolate is the owner.
+fn owned_loader_state(
+    scope: &mut v8::PinScope,
+    id: u64,
+) -> Option<tokio::sync::watch::Receiver<LoaderState>> {
+    let owner = scope.get_slot::<LoaderOwner>()?.clone();
+    loader_registry()
+        .lock()
+        .unwrap()
+        .get(&id)
+        .filter(|entry| entry.owner == owner)
+        .map(|entry| entry.state.clone())
 }
 
 /// Remove the registry references for every child of `owner`. The caller
@@ -7675,7 +8029,7 @@ fn admit_loaded_worker(
         ));
     }
 
-    let id = LOADER_NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let id = fresh_loader_id(&registry)?;
     registry.insert(id, LoaderEntry { owner, state });
     Ok(id)
 }
@@ -7720,6 +8074,14 @@ fn op_loader_load(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
+    let caller = isolate_config(scope);
+    // A Worker Loader binding is a deployment's; a loaded Worker has none.
+    if caller.origin == WorkerOrigin::Dynamic {
+        return loader_throw(
+            scope,
+            "worker loader: this Worker has no Worker Loader binding",
+        );
+    }
     let generation = current_generation(scope);
     let code_json = args.get(0).to_rust_string_lossy(scope);
     let code: serde_json::Value = match serde_json::from_str(&code_json) {
@@ -7877,8 +8239,13 @@ fn op_loader_load(
                 return loader_throw(scope, "worker loader: env capability props are not bytes");
             };
             total_size = total_size.saturating_add(props.len());
+            let script = script_value.to_rust_string_lossy(scope);
+            // A Worker hands a loaded Worker only a service it may call itself.
+            if let Err(error) = caller.may_name_service(&script, entrypoint.as_deref(), &props) {
+                return loader_throw(scope, &format!("worker loader: env: {error}"));
+            }
             routes.push(LoaderEnvRoute {
-                script: script_value.to_rust_string_lossy(scope),
+                script,
                 entrypoint,
                 props,
             });
@@ -7927,6 +8294,11 @@ fn op_loader_load(
                 )
             }
         };
+        if let Err(error) =
+            caller.may_name_service(&route.script, route.entrypoint.as_deref(), &props)
+        {
+            return loader_throw(scope, &format!("worker loader: globalOutbound: {error}"));
+        }
         let entrypoint = match route.entrypoint {
             Some(name) => Some(crate::WorkerFetchEntrypoint { name, props }),
             None if props.is_empty() => None,
@@ -8096,11 +8468,7 @@ fn op_loader_fetch(
         },
         None => RequestBodyGuard::of(&body),
     };
-    let loaded = loader_registry()
-        .lock()
-        .unwrap()
-        .get(&id)
-        .map(|entry| entry.state.clone());
+    let loaded = owned_loader_state(scope, id);
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Service);
     let stream_service = http_stream_service();
     let async_id = asyncrt::enqueue(async move {
@@ -8153,7 +8521,7 @@ fn op_loader_fetch(
         // context. That context owns an unread body tail through its
         // waitUntil work.
         body_guard.disarm();
-        encode_http_response(response, false, &stream_service)
+        encode_http_response(response, None, &stream_service)
     });
     let response = promise_for(scope, async_id);
     if let Some(request_id) = cancel_id {
@@ -8199,11 +8567,7 @@ fn op_loader_rpc(
     // value is an unbounded per-call allocation in the host. The harness checks
     // nothing here: it runs in the calling worker's isolate beside the
     // application's code, so only this op can bound the value.
-    let loaded = loader_registry()
-        .lock()
-        .unwrap()
-        .get(&id)
-        .map(|entry| entry.state.clone());
+    let loaded = owned_loader_state(scope, id);
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Service);
     let async_id = asyncrt::enqueue(async move {
         // The same rule as `op_loader_fetch`: the call carries cell state.
@@ -8357,7 +8721,7 @@ impl LoadedFacet {
 }
 
 /// The loader id of a class from the script's own `ctx.exports`. Loaded
-/// Workers' ids start at 1.
+/// Workers' ids are random and never zero (`fresh_loader_id`).
 const OWN_SCRIPT_LOADER: u64 = 0;
 
 /// The isolate a facet's class runs in: a loaded Worker's, or, for a class
@@ -8368,18 +8732,16 @@ enum FacetHost {
 }
 
 impl FacetHost {
-    /// Resolved in the op, while the root's turn names its slot.
-    fn of(loader: u64) -> Result<Self, String> {
+    /// Resolved in the op, while the root's turn names its slot. A loaded
+    /// Worker another isolate loaded answers as an unknown one.
+    fn of(scope: &mut v8::PinScope, loader: u64) -> Result<Self, String> {
         if loader == OWN_SCRIPT_LOADER {
             return crate::pool::current_slot()
                 .map(Self::Own)
                 .ok_or_else(|| "facet: no isolate runs this turn".to_string());
         }
-        loader_registry()
-            .lock()
-            .unwrap()
-            .get(&loader)
-            .map(|entry| Self::Loaded(entry.state.clone()))
+        owned_loader_state(scope, loader)
+            .map(Self::Loaded)
             .ok_or_else(|| "worker loader: unknown worker".to_string())
     }
 
@@ -8670,6 +9032,9 @@ fn op_facet_rpc(
     let loader = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
     let class_name = args.get(1).to_rust_string_lossy(scope);
     let parent_scope = args.get(2).to_rust_string_lossy(scope);
+    if let Err(error) = require_facet_parent(scope, &parent_scope) {
+        return loader_throw(scope, &error);
+    }
     let owner = args.get(3).to_rust_string_lossy(scope);
     let name = args.get(4).to_rust_string_lossy(scope);
     let Some(id_sc) = view_bytes(args.get(5)) else {
@@ -8691,7 +9056,7 @@ fn op_facet_rpc(
         }
         Err(error) => return loader_throw(scope, &error.to_string()),
     };
-    let host = FacetHost::of(loader);
+    let host = FacetHost::of(scope, loader);
     let trace = current_trace_context(scope);
     let async_id = asyncrt::enqueue(async move {
         let facet = prepare_facet(
@@ -8752,6 +9117,9 @@ fn op_facet_fetch(
     let loader = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
     let class_name = args.get(1).to_rust_string_lossy(scope);
     let parent_scope = args.get(2).to_rust_string_lossy(scope);
+    if let Err(error) = require_facet_parent(scope, &parent_scope) {
+        return loader_throw(scope, &error);
+    }
     let owner = args.get(3).to_rust_string_lossy(scope);
     let name = args.get(4).to_rust_string_lossy(scope);
     let Some(id_sc) = view_bytes(args.get(5)) else {
@@ -8794,9 +9162,11 @@ fn op_facet_fetch(
         }
         Err(error) => return loader_throw(scope, &error.to_string()),
     };
-    let host = FacetHost::of(loader);
+    let host = FacetHost::of(scope, loader);
     let trace = current_trace_context(scope);
     let stream_service = http_stream_service();
+    // A socket in the reply is handed to this request alone (`ws_mint_bind_token`).
+    let receiver = Arc::downgrade(&event_context(scope));
     let async_id = asyncrt::enqueue(async move {
         let facet = prepare_facet(
             host?,
@@ -8842,7 +9212,7 @@ fn op_facet_fetch(
                 };
                 facet.gate_response(socket).await?;
                 facet.attach_websocket(&response);
-                encode_http_response(response, true, &stream_service)
+                encode_http_response(response, Some(&receiver), &stream_service)
             }
             Ok(Err(error)) => Err(format!("{error}")),
             Err(_) => match driving.await {
@@ -8862,9 +9232,12 @@ fn op_facet_abort(
     let loader = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
     let class_name = args.get(1).to_rust_string_lossy(scope);
     let parent_scope = args.get(2).to_rust_string_lossy(scope);
+    if let Err(error) = require_facet_parent(scope, &parent_scope) {
+        return loader_throw(scope, &error);
+    }
     let owner = args.get(3).to_rust_string_lossy(scope);
     let name = args.get(4).to_rust_string_lossy(scope);
-    let host = FacetHost::of(loader);
+    let host = FacetHost::of(scope, loader);
     let facet_scope = facet_scope(&class_name, &parent_scope, &owner, &name);
     // The root that recorded the facet, and the facet's place below it. A
     // parent without storage has no record to drop and no facet below.
@@ -8926,6 +9299,9 @@ fn op_facet_delete(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let parent_scope = args.get(0).to_rust_string_lossy(scope);
+    if let Err(error) = require_facet_parent(scope, &parent_scope) {
+        return loader_throw(scope, &error);
+    }
     let name = args.get(1).to_rust_string_lossy(scope);
     let parent = match storage::storage_identity(&parent_scope) {
         Ok(Some(parent)) => parent,
@@ -8980,7 +9356,18 @@ fn op_loader_drop(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
-    if let Some(entry) = loader_registry().lock().unwrap().remove(&id) {
+    let Some(owner) = scope.get_slot::<LoaderOwner>().cloned() else {
+        return;
+    };
+    let entry = {
+        let mut registry = loader_registry().lock().unwrap();
+        // Only the isolate that loaded a Worker can release it.
+        match registry.get(&id) {
+            Some(entry) if entry.owner == owner => registry.remove(&id),
+            _ => None,
+        }
+    };
+    if let Some(entry) = entry {
         // This op runs while the parent isolate is entered. The load state can
         // own the loaded isolate, and V8 forbids dropping one isolate while a
         // different isolate is entered on the same thread. Hand the final
@@ -9013,6 +9400,9 @@ fn op_do_call_impl(
     cancellable: bool,
 ) {
     let cell = args.get(0).to_rust_string_lossy(scope);
+    if let Err(error) = may_call_object(scope, &cell) {
+        return loader_throw(scope, &error);
+    }
     let name_value = args.get(1);
     let name = (!name_value.is_null_or_undefined()).then(|| name_value.to_rust_string_lossy(scope));
     let url = args.get(2).to_rust_string_lossy(scope);
@@ -9082,10 +9472,12 @@ fn op_do_call_impl(
         parent: current_trace_context(scope),
     };
     let stream_service = http_stream_service();
+    // A socket in the reply is handed to this request alone (`ws_mint_bind_token`).
+    let receiver = Arc::downgrade(&event_context(scope));
     let id = asyncrt::enqueue(async move {
         gated_channel_send(gate, &DO_CALL_TX, request, "no proxy channel").await?;
         let result = match rx.await {
-            Ok(Ok(response)) => encode_http_response(response, true, &stream_service),
+            Ok(Ok(response)) => encode_http_response(response, Some(&receiver), &stream_service),
             Ok(Err(e)) => Err(format!("{e}")),
             Err(e) => Err(format!("proxy dropped: {e}")),
         };
@@ -9262,6 +9654,9 @@ fn op_rpc_call(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let cell = args.get(0).to_rust_string_lossy(scope);
+    if let Err(error) = may_call_object(scope, &cell) {
+        return loader_throw(scope, &error);
+    }
     let name_value = args.get(1);
     let name = (!name_value.is_null_or_undefined()).then(|| name_value.to_rust_string_lossy(scope));
     let method = args.get(2).to_rust_string_lossy(scope);
@@ -9394,11 +9789,15 @@ fn op_fetch(
             reply: tx,
         };
         let stream_service = http_stream_service();
+        // A socket in the reply is handed to this request alone (`ws_mint_bind_token`).
+        let receiver = Arc::downgrade(&event_context(scope));
         let id = asyncrt::enqueue(async move {
             let mut cancel_guard = cancel_guard;
             gated_channel_send(gate, &SVC_CALL_TX, request, "no service binding channel").await?;
             let result = match rx.await {
-                Ok(Ok(response)) => encode_http_response(response, true, &stream_service),
+                Ok(Ok(response)) => {
+                    encode_http_response(response, Some(&receiver), &stream_service)
+                }
                 Ok(Err(error)) => Err(format!("{error}")),
                 Err(error) => Err(format!("globalOutbound Fetcher dropped: {error}")),
             };
@@ -9506,13 +9905,16 @@ fn op_fetch(
             finish(false, None, Some(error.clone()));
         })?;
         let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
-        // a timeout bounds a black-hole host: the future settles (Err) instead
-        // of parking run_loop forever — the hang the Drop guard can't catch.
+        // The budget bounds the request, not its answer's body: connect, a
+        // streamed request body, and the wait for the response head settle
+        // (Err) instead of parking run_loop forever, the hang the Drop guard
+        // can't catch. reqwest's own timeout is a total one, which cut a body
+        // still streaming at the budget (a model's answer, a download), so
+        // the body has its own bound: no bytes for `CELLD_HTTP_STREAM_IDLE_S`
+        // (`response_body_stream`; Cello's d0e4168).
         let fetch_timeout = crate::env_vars::positive_or("CELLD_FETCH_TIMEOUT_S", 120)
             .expect("validated CELLD_FETCH_TIMEOUT_S");
-        let mut rb = client
-            .request(m, &url)
-            .timeout(std::time::Duration::from_secs(fetch_timeout));
+        let mut rb = client.request(m, &url);
         // reqwest omits Content-Length for an empty Vec, which collapses the
         // wire representation of `Some([])` into the representation of
         // `None`. Install the zero length here unless the Worker supplied a
@@ -9547,14 +9949,23 @@ fn op_fetch(
         // connection, which is what tells the upstream to stop producing. After
         // this point the response body is a registered stream, and
         // `__http_stream_cancel` is what ends it.
+        let send = async move {
+            match crate::asyncrt::timeout(std::time::Duration::from_secs(fetch_timeout), rb.send())
+                .await
+            {
+                Ok(Ok(response)) => Ok(response),
+                Ok(Err(error)) => Err(fetch_request_error(&error)),
+                Err(_) => Err(format!("fetch: no response within {fetch_timeout} s")),
+            }
+        };
         let sent = match cancel {
             Some(cancel) => crate::asyncrt::select_biased! {
                 "a cancel that is ready wins a tie, so an aborted request never \
                  hands back a response and never leaves a body stream nobody reads";
                 _ = cancel => None,
-                result = rb.send() => Some(result),
+                result = send => Some(result),
             },
-            None => Some(rb.send().await),
+            None => Some(send.await),
         };
         let Some(sent) = sent else {
             let error = "fetch: the request was aborted".to_string();
@@ -9576,9 +9987,9 @@ fn op_fetch(
                         )
                     })
                     .collect::<Vec<_>>();
-                let Some(stream_id) =
-                    stream_service.register_source(HttpStreamSource::Response(resp))
-                else {
+                let Some(stream_id) = stream_service.register_source(HttpStreamSource::Stream(
+                    crate::http_streams::response_body_stream(resp),
+                )) else {
                     let error = format!("fetch: {HTTP_STREAM_REGISTRATION_CLOSED}");
                     finish(false, Some(status), Some(error.clone()));
                     return Err(error);
@@ -9589,8 +10000,7 @@ fn op_fetch(
                 })
                 .to_string())
             }
-            Err(e) => {
-                let error = fetch_request_error(&e);
+            Err(error) => {
                 finish(false, None, Some(error.clone()));
                 Err(error)
             }
@@ -9609,6 +10019,11 @@ fn op_asset_fetch(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let script = args.get(0).to_rust_string_lossy(scope);
+    // A Worker reads only its own assets, through the binding it declares.
+    let config = isolate_config(scope);
+    if config.asset_binding.is_none() || script != config.script_name {
+        return loader_throw(scope, "assets: this Worker has no binding to those assets");
+    }
     let method = args.get(1).to_rust_string_lossy(scope);
     let url = args.get(2).to_rust_string_lossy(scope);
     let headers: Vec<(String, String)> =
@@ -9641,7 +10056,7 @@ fn op_asset_fetch(
             return Err("no asset resolver channel".to_string());
         }
         match rx.await {
-            Ok(Ok(response)) => encode_http_response(response, false, &stream_service),
+            Ok(Ok(response)) => encode_http_response(response, None, &stream_service),
             Ok(Err(error)) => Err(format!("asset fetch: {error}")),
             Err(error) => Err(format!("asset resolver dropped: {error}")),
         }
@@ -12916,7 +13331,15 @@ fn make_request<'s>(
         .ok_or_else(|| anyhow!("makeRequest threw"))
 }
 
-fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>) -> Result<HttpResponse> {
+/// Read a handler's response. `cell` and `responder` name who answers (the
+/// cell, if any, and the request context), against which the socket the
+/// response hands over is checked.
+fn read_response(
+    scope: &mut v8::PinScope,
+    ret: v8::Local<v8::Value>,
+    cell: Option<&str>,
+    responder: &Arc<IoContext>,
+) -> Result<HttpResponse> {
     let f = internal_function(scope, "__readResponse")?;
     let recv = v8::undefined(scope).into();
     let out = f
@@ -12980,7 +13403,14 @@ fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>) -> Result<
         .get(scope, wk.into())
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_else(|| "null".into());
-    let ws = serde_json::from_str(&ws_json).ok();
+    let ws: Option<WsTarget> = serde_json::from_str(&ws_json).ok();
+    if let Some(target) = &ws {
+        if !websocket::ws_response_target_allowed(cell, responder, target) {
+            return Err(anyhow!(
+                "the response's WebSocket is not the responder's to hand over"
+            ));
+        }
+    }
     let worker_id = out
         .get(scope, worker_wk.into())
         .and_then(|value| value.integer_value(scope))
@@ -12990,7 +13420,7 @@ fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>) -> Result<
         None
     } else {
         Some(
-            websocket::transfer_worker_websocket_handoff(worker_id)
+            websocket::transfer_worker_websocket_handoff(responder, worker_id)
                 .ok_or_else(|| anyhow!("Worker WebSocket {worker_id} has no frame handoff"))?,
         )
     };

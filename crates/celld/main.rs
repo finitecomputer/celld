@@ -1275,6 +1275,7 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                                 id: 0,
                                 scope: scope.clone(),
                                 tunnel: Some(parked),
+                                bind: None,
                             })),
                             stream: None,
                             write_position: None,
@@ -4082,6 +4083,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                     crons,
                     containers: Vec::new(),
                     fence_image: None,
+                    cross_script_classes: Vec::new(),
                 }),
                 GenerationOptions {
                     node: node.clone(),
@@ -4936,6 +4938,11 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             }
         }
     };
+    // fork (FIN-1077): a node that keeps its containers destroys none from
+    // here on (`ContainerEngine::stopping`)
+    if let Some(engine) = celld::container::engine_if_ready() {
+        engine.stopping();
+    }
     // This deadline starts at the stop signal and covers token acquisition,
     // request drain, ownership handoff, transport flush, and local durability
     // shutdown. Progress can extend only the inner stall deadline. The

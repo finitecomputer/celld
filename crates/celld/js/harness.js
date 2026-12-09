@@ -3831,6 +3831,8 @@ __celld.__makeLoader = () => {
   });
 };
 
+// `script` names the target script; in a loaded Worker it is instead the index
+// of a route its parent granted, which the host resolves (`granted_service`).
 const __makeServiceBinding = __celld.__makeServiceBinding =
   (script, entrypoint = null, propsSc = undefined) => {
   const target = __named(Fetcher, {
@@ -3977,7 +3979,7 @@ const __makeServiceBinding = __celld.__makeServiceBinding =
   return binding;
 };
 
-__celld.__installLoaderEnv = (bytes, routes) => {
+__celld.__installLoaderEnv = (bytes, routeCount) => {
   const env = __sc_decode(bytes);
   const seen = new Set();
   const revive = (v) => {
@@ -3985,15 +3987,14 @@ __celld.__installLoaderEnv = (bytes, routes) => {
     const routeIndex = Object.prototype.hasOwnProperty.call(
         v, __loaderServiceMarker) ? v[__loaderServiceMarker] : undefined;
     if (Number.isSafeInteger(routeIndex) && routeIndex >= 0) {
-      // Rust supplies flat [script, entrypoint, props] triples, and the marker
-      // stores the triple index rather than an offset into that array.
-      const routeOffset = routeIndex * 3;
-      if (!Number.isSafeInteger(routeOffset) || routeOffset + 2 >= routes.length)
+      if (routeIndex >= routeCount)
         throw new DOMException(
           "Worker Loader env contains an invalid capability.",
           "DataCloneError");
-      return __makeServiceBinding(
-        routes[routeOffset], routes[routeOffset + 1], routes[routeOffset + 2]);
+      // The host keeps the route's script, entrypoint and props, and resolves
+      // the binding's calls by this index: nothing in this isolate can change
+      // what a capability reaches.
+      return __makeServiceBinding(routeIndex);
     }
     if (seen.has(v)) return v;
     seen.add(v);
@@ -5424,7 +5425,10 @@ const __fetcherHelper = (fetch, prop) => {
   };
 };
 function makeNamespace(className) {
-  const namespaceKey = __cell.namespaceKeys[className];
+  // fork: a class of another script (`script_name`) is keyed by its owner.
+  const namespaceKey = Object.hasOwn(__cell.namespaceKeys, className)
+    ? __cell.namespaceKeys[className]
+    : __cell.crossScriptNamespaceKeys[className];
   if (typeof namespaceKey !== "string")
     throw new Error("no Durable Object namespace key for " + className);
   return new DurableObjectNamespace(className, namespaceKey);
@@ -6311,6 +6315,7 @@ const __cell = __celld.__cell = {
   env: {},
   idNames: {},
   namespaceKeys: {},
+  crossScriptNamespaceKeys: {},
   node: "",
   deleteAllDeletesAlarm: false,
   compat: { jsRpc: false, fetcherGetPutDelete: false, queueJsonMessages: false },
@@ -10877,12 +10882,14 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
       // Bind before the pump: the op registers this socket's queue on this
       // thread, so the first `__ws_next` cannot run ahead of it.
       if (this._boundTarget !== null && !this._bound) {
-        this._bound = true;
+        // Bound once the host takes it: a join the host refuses leaves the
+        // socket to the request it was handed to.
         __ws_bind_target(
           this._id,
           JSON.stringify(this._boundTarget),
           __currentActorScope(),
         );
+        this._bound = true;
       }
       this.readyState = WebSocket.READY_STATE_OPEN;
       if (this._polled) this._startPump();
