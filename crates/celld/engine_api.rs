@@ -108,6 +108,11 @@ pub struct WsTarget {
     /// survive the isolate round trip, so it serializes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tunnel: Option<u64>,
+    /// The single-use token that lets the script it was handed to join this
+    /// socket or return it (`ws_mint_bind_token`). Its own socket a cell
+    /// names without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind: Option<u64>,
 }
 
 pub enum HttpResponseWebSocket {

@@ -63,6 +63,12 @@ response can reveal, as the Cloudflare
 [output gate](https://developers.cloudflare.com/durable-objects/best-practices/rules-of-durable-objects/)
 does, so an application does not have to `await` a `put()`.
 
+A handler whose caller hangs up runs on to its end, as in workerd: its
+`request.signal` fires and its answer reaches no one, but the timers, calls,
+and storage it awaits are the object's, not the request's. This holds for a
+caller that reaches the object through a Worker too. A node that stops ends the
+handler instead.
+
 The output gate holds each WebSocket frame only for its own proof, so a
 `webSocketMessage()` handler that sends and then awaits delivers that frame
 while it runs. On one socket, celld starts message handlers in arrival order
@@ -100,6 +106,11 @@ the bucket covers the alarm. A hibernated cell fires its alarm on its owner
 node. One node holds the waker role, and it wakes only a cell whose owner
 stopped.
 
+An object runs one copy of its alarm at a time, as on Cloudflare. A handler that
+runs long is not fired again beside itself: the alarm retries only once the
+running copy has ended, by returning, throwing, or being stopped at the handler
+budget (`CELLD_HANDLER_BUDGET_S`, default 300 seconds).
+
 ## Differences from Cloudflare
 
 - celld makes no placement, migration, or jurisdiction promise. A cell runs on
@@ -107,6 +118,10 @@ stopped.
   `namespace.jurisdiction()` throw.
 - The key of a namespace contains the script name, so a rename of the script
   changes every id that `idFromName()` derives.
+- A binding with `script_name` reaches the objects of that script, as on
+  Cloudflare, and its ids derive from that script's key. The node must also
+  run that script (see [Bindings](../cloudflare-compat.md#durable-objects-of-another-script)),
+  and one deployment has one class of each name.
 - A `migrations` entry accepts `tag` and `new_sqlite_classes` only. A class
   rename, a class delete, and a class transfer stop the deployment.
 - A Durable Object event keeps pending I/O active after the handler returns, so
