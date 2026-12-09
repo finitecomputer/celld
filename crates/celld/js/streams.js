@@ -124,6 +124,9 @@ class ReadableStreamDefaultReader {
       return Promise.reject(
         new TypeError(RELEASED));
     const s = this.#stream;
+    // A host stream's check on its caller; see WritableStream._guard.
+    const refused = s._guard?.();
+    if (refused) return Promise.reject(refused);
     s._disturbed = true;
     if (s._errored)
       return Promise.reject(s._error);
@@ -154,6 +157,8 @@ class ReadableStreamDefaultReader {
   }
 
   releaseLock() {
+    const refused = this.#stream._guard?.();
+    if (refused) throw refused;
     if (!this.#released) {
       const s = this.#stream;
       // Reject pending read requests per spec.
@@ -177,11 +182,17 @@ class ReadableStreamDefaultReader {
     if (this.#released)
       return Promise.reject(
         new TypeError(RELEASED));
+    const refused = this.#stream._guard?.();
+    if (refused) return Promise.reject(refused);
     return this.#stream._cancel(reason);
   }
 }
 
 class ReadableStream {
+  // A host stream's check on its caller; see WritableStream._guard. Asked
+  // by every entry point: getReader (so pipes, tee and iteration), cancel,
+  // and the reader's read, cancel and releaseLock.
+  _guard = null;
   _queue = [];
   // Parallel array of chunk sizes (always 1 when no
   // strategy.size is set) and the running total, for
@@ -403,6 +414,8 @@ class ReadableStream {
   }
 
   getReader(options) {
+    const refused = this._guard?.();
+    if (refused) throw refused;
     if (options !== undefined && options !== null) {
       if (options.mode !== undefined)
         throw new TypeError(
@@ -447,6 +460,8 @@ class ReadableStream {
   }
 
   cancel(reason) {
+    const refused = this._guard?.();
+    if (refused) return Promise.reject(refused);
     if (this._locked)
       return Promise.reject(new TypeError(
         "Cannot cancel a locked ReadableStream"));

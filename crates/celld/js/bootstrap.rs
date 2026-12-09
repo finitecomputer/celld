@@ -396,29 +396,47 @@ pub(super) fn populate_cf_exports(
     Ok(())
 }
 
+/// `__cell.namespaceKeys`: each of this script's own classes, keyed by this
+/// script; and (fork) `__cell.crossScriptNamespaceKeys`: each class a binding
+/// names in another script (`cross_script`, as (class, owner)), keyed by its
+/// owner, so its ids are the ids the owner's own binding derives. The second
+/// is a registry of its own: `ctx.exports` reads the first as "a class of
+/// this script with storage", which another script's class is not.
 pub(super) fn inject_namespace_keys(
     scope: &mut v8::PinScope,
     script_name: &str,
     do_classes: &[String],
+    cross_script: &[(String, String)],
 ) -> Result<()> {
     let cell = cell_state(scope)?;
-    let keys_key = v8::String::new(scope, "namespaceKeys").unwrap();
-    let keys = cell
-        .get(scope, keys_key.into())
-        .and_then(|value| value.to_object(scope))
-        .ok_or_else(|| anyhow!("missing Durable Object namespace registry"))?;
     let script_key = v8::String::new(scope, "script").unwrap();
     let script_value = v8::String::new(scope, script_name).unwrap();
     cell.set(scope, script_key.into(), script_value.into());
-    for class_name in do_classes {
-        let class_key = v8::String::new(scope, class_name).unwrap();
-        let namespace_key = super::namespace_key(script_name, class_name);
-        let namespace_key = v8::String::new(scope, &namespace_key).unwrap();
-        if !keys
-            .set(scope, class_key.into(), namespace_key.into())
-            .unwrap_or(false)
-        {
-            anyhow::bail!("could not register namespace key for {class_name}");
+    let own = do_classes
+        .iter()
+        .map(|class| (class.as_str(), script_name));
+    let other = cross_script
+        .iter()
+        .map(|(class, owner)| (class.as_str(), owner.as_str()));
+    for (registry, classes) in [
+        ("namespaceKeys", own.collect::<Vec<_>>()),
+        ("crossScriptNamespaceKeys", other.collect()),
+    ] {
+        let registry_key = v8::String::new(scope, registry).unwrap();
+        let keys = cell
+            .get(scope, registry_key.into())
+            .and_then(|value| value.to_object(scope))
+            .ok_or_else(|| anyhow!("missing Durable Object namespace registry {registry}"))?;
+        for (class_name, script) in classes {
+            let class_key = v8::String::new(scope, class_name).unwrap();
+            let namespace_key = super::namespace_key(script, class_name);
+            let namespace_key = v8::String::new(scope, &namespace_key).unwrap();
+            if !keys
+                .set(scope, class_key.into(), namespace_key.into())
+                .unwrap_or(false)
+            {
+                anyhow::bail!("could not register namespace key for {class_name}");
+            }
         }
     }
     Ok(())
@@ -694,21 +712,9 @@ pub(super) fn build_env(scope: &mut v8::PinScope, config: &WorkerConfig) -> Resu
     run_host_snippet(scope, "env install failed", &src)?;
     if let Some(env) = &config.loader_env {
         let installer = internal_function(scope, "__installLoaderEnv")?;
-        // A flat [script, entrypoint, props, ...] array avoids one V8 array
-        // allocation for every capability that the parent transfers.
-        let routes = v8::Array::new(scope, env.routes.len().saturating_mul(3) as i32);
-        for (index, route) in env.routes.iter().enumerate() {
-            let offset = (index * 3) as u32;
-            let script = v8::String::new(scope, &route.script).unwrap();
-            routes.set_index(scope, offset, script.into());
-            let entrypoint: v8::Local<v8::Value> = match &route.entrypoint {
-                Some(name) => v8::String::new(scope, name).unwrap().into(),
-                None => v8::null(scope).into(),
-            };
-            routes.set_index(scope, offset + 1, entrypoint);
-            let props = super::bytes_value(scope, route.props.clone());
-            routes.set_index(scope, offset + 2, props);
-        }
+        // Only the number of routes: each capability's script, entrypoint and
+        // props stay with the host, which resolves a call by route index.
+        let routes = v8::Integer::new_from_unsigned(scope, env.routes.len() as u32);
         let bytes = super::bytes_value(scope, env.bytes.clone());
         let tc = std::pin::pin!(v8::TryCatch::new(scope));
         let tc = &mut tc.init();

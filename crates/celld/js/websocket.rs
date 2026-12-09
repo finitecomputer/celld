@@ -1,3 +1,4 @@
+// Modified by Ryuz Corp (Cello): socket ops answer only the socket's owner, adapted to this fork.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 //! WebSockets inside the isolate: the registry, the ops JS calls, and the
@@ -7,8 +8,69 @@
 //! connects the two — JS holds an id, and this module knows what that id
 //! is attached to. Frames emitted inside an output-gate region are held
 //! until the gate opens, which is why emitting is not simply a send.
+//!
+//! Every op that takes an id answers only the socket's owner (`ws_owner`),
+//! decided from the running event: an op that uses a socket answers another's
+//! as it answers a closed one, and an op that registers one refuses an id
+//! another owner holds.
 use super::*;
 pub use crate::ws_registry::*;
+
+/// Whether the running event may use socket `id`: only its owner may, and an
+/// id nothing holds is no one's.
+fn ws_may_use(context: &Arc<IoContext>, id: u64) -> bool {
+    let Some(owner) = ws_owner(id) else {
+        return false;
+    };
+    let cell = current_cell_event(context).map(|frame| frame.storage);
+    owner.is(cell.as_deref(), context)
+}
+
+/// Refuse to register `id` when another owner holds it. An op takes an id
+/// fresh from `__ws_alloc`, or one its own owner already holds (a socket
+/// accepted again after a wake).
+fn ws_claim(
+    scope: &mut v8::PinScope,
+    context: &Arc<IoContext>,
+    id: u64,
+    what: &str,
+) -> Result<(), ()> {
+    if id != 0 && (!ws_id_registered(id) || ws_may_use(context, id)) {
+        return Ok(());
+    }
+    loader_throw(scope, &format!("{what}: the socket is not this caller's"));
+    Err(())
+}
+
+/// Refuse a cell scope other than the running event's: a socket's cell
+/// routes its frames and events, so naming another would hand that cell the
+/// socket.
+fn own_socket_cell(scope: &mut v8::PinScope, cell: &str, what: &str) -> Result<(), ()> {
+    let running = current_cell_event(&event_context(scope)).map(|frame| frame.storage);
+    if running.as_deref() == Some(cell) {
+        return Ok(());
+    }
+    loader_throw(
+        scope,
+        &format!("{what}: {cell:?} is not the running Durable Object"),
+    );
+    Err(())
+}
+
+/// Whether the host may attach a client to the socket a response names: the
+/// responding cell's own socket, handed over once, or a socket or parked
+/// cross-node upgrade handed to the responding request (its single-use
+/// token, spent here).
+pub(super) fn ws_response_target_allowed(
+    cell: Option<&str>,
+    responder: &Arc<IoContext>,
+    target: &WsTarget,
+) -> bool {
+    if target.tunnel.is_none() && ws_hand_over_own(cell, target) {
+        return true;
+    }
+    ws_spend_bind_token(target, responder)
+}
 
 #[derive(Default)]
 pub(super) struct WsCapture {
@@ -19,21 +81,28 @@ pub(super) struct WsCapture {
     promise: Option<v8::Global<v8::Promise>>,
 }
 
-fn prepare_worker_websocket_handoff(id: u64) {
+fn prepare_worker_websocket_handoff(owner: &Arc<IoContext>, id: u64) {
     let (inbound, receiver) = ws_pull_channel();
-    ws_pull_register(id, receiver);
+    ws_pull_register(id, receiver, Arc::downgrade(owner));
     ws_register_outbound(id, "", None);
-    ws_track_request_socket(id);
+    ws_track_request_socket(owner, id);
     let registry = ws_registry();
     let replaced = registry.lock().unwrap().worker_handoffs.insert(id, inbound);
     drop(replaced);
 }
 
-pub(super) fn transfer_worker_websocket_handoff(id: u64) -> Option<WorkerWebSocket> {
+pub(super) fn transfer_worker_websocket_handoff(
+    responder: &Arc<IoContext>,
+    id: u64,
+) -> Option<WorkerWebSocket> {
+    // Only the request that prepared the handoff can return its socket.
+    if !ws_may_use(responder, id) {
+        return None;
+    }
     let inbound = ws_registry().lock().unwrap().worker_handoffs.remove(&id)?;
     // The response now owns cleanup. Transfer the frame channel and request
     // ownership together so request retirement cannot close a returned socket.
-    current_context()
+    responder
         .sockets
         .lock()
         .unwrap()
@@ -70,9 +139,11 @@ pub(super) fn ws_close_request_sockets(opened: Vec<u64>) {
     }
 }
 
-/// Account a Worker socket to the request that opened it.
-fn ws_track_request_socket(id: u64) {
-    current_context().sockets.lock().unwrap().push(id);
+/// Account a Worker socket to the request that opened it: the context its
+/// owner names (`ws_pull_register`), so the request that owns a socket is the
+/// one whose end closes it.
+fn ws_track_request_socket(context: &IoContext, id: u64) {
+    context.sockets.lock().unwrap().push(id);
 }
 
 pub(super) fn ws_capture_begin() {
@@ -252,7 +323,11 @@ pub(super) fn op_ws_send(
         .map(|n| n.value() as u64)
         .unwrap_or(0);
     let data = args.get(1).to_rust_string_lossy(scope);
-    ws_emit(&event_context(scope), id, WsOut::Text(data));
+    let context = event_context(scope);
+    // Another's socket, as a closed one: the frame goes nowhere.
+    if ws_may_use(&context, id) {
+        ws_emit(&context, id, WsOut::Text(data));
+    }
 }
 pub(super) fn op_ws_send_binary(
     scope: &mut v8::PinScope,
@@ -265,7 +340,10 @@ pub(super) fn op_ws_send_binary(
         .map(|n| n.value() as u64)
         .unwrap_or(0);
     let data = view_bytes(args.get(1)).unwrap_or_default();
-    ws_emit(&event_context(scope), id, WsOut::Binary(data));
+    let context = event_context(scope);
+    if ws_may_use(&context, id) {
+        ws_emit(&context, id, WsOut::Binary(data));
+    }
 }
 pub(super) fn op_ws_close(
     scope: &mut v8::PinScope,
@@ -279,7 +357,10 @@ pub(super) fn op_ws_close(
         .unwrap_or(0);
     let code = args.get(1).uint32_value(scope).unwrap_or(1000) as u16;
     let reason = args.get(2).to_rust_string_lossy(scope);
-    ws_emit(&event_context(scope), id, WsOut::Close(code, reason));
+    let context = event_context(scope);
+    if ws_may_use(&context, id) {
+        ws_emit(&context, id, WsOut::Close(code, reason));
+    }
 }
 pub(super) fn op_ws_alloc(
     scope: &mut v8::PinScope,
@@ -299,7 +380,10 @@ pub(super) fn op_ws_prepare_worker_handoff(
         .to_integer(scope)
         .map(|n| n.value() as u64)
         .unwrap_or(0);
-    prepare_worker_websocket_handoff(id);
+    let context = event_context(scope);
+    if ws_claim(scope, &context, id, "WebSocket handoff").is_ok() {
+        prepare_worker_websocket_handoff(&context, id);
+    }
 }
 /// The facet record of an outbound socket that `cell` opens, when the running
 /// event belongs to a Durable Object facet.
@@ -314,19 +398,21 @@ fn dialing_facet(scope: &mut v8::PinScope, cell: &str) -> Result<Option<FacetSoc
     if cell.is_empty() {
         return Ok(None);
     }
+    let frame = current_cell_event(&event_context(scope));
+    // The socket's frames route by `cell`, so it must be the running object.
+    if frame.as_ref().map(|frame| frame.storage.as_str()) != Some(cell) {
+        return Err(format!(
+            "websocket: the socket names {cell}, which is not the running Durable Object"
+        ));
+    }
     let Some(EgressFrame {
         storage,
         root: Some(root),
         ..
-    }) = current_cell_event(&event_context(scope))
+    }) = frame
     else {
         return Ok(None);
     };
-    if storage != cell {
-        return Err(format!(
-            "websocket: the socket names {cell}, but the running Durable Object facet is {storage}"
-        ));
-    }
     let opening = storage::facet_opening(&storage).ok_or(
         "websocket: the Durable Object facet that opened this socket is no longer running",
     )?;
@@ -393,10 +479,13 @@ pub(super) fn op_ws_upgrade(
     // port of the calling object's own is reached through this form too.
     let context = event_context(scope);
     let egress = socket_egress(|| own_container_port(&context, &url));
+    if ws_claim(scope, &context, id, "WebSocket").is_err() {
+        return;
+    }
     let pull = cell.is_empty().then(|| {
         let (pull_tx, pull_rx) = ws_pull_channel();
-        ws_pull_register(id, pull_rx);
-        ws_track_request_socket(id);
+        ws_pull_register(id, pull_rx, Arc::downgrade(&context));
+        ws_track_request_socket(&context, id);
         pull_tx
     });
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -457,7 +546,16 @@ pub(super) fn op_ws_next(
         .to_integer(scope)
         .map(|n| n.value() as u64)
         .unwrap_or(0);
-    let queue = ws_pull().lock().unwrap().get(&id).cloned();
+    // Another's socket answers as one that is not registered.
+    let queue = ws_may_use(&event_context(scope), id)
+        .then(|| {
+            ws_pull()
+                .lock()
+                .unwrap()
+                .get(&id)
+                .map(|entry| entry.queue.clone())
+        })
+        .flatten();
     let async_id = asyncrt::enqueue_io_context(async move {
         let Some(queue) = queue else {
             return Ok(WsPull::Close(1006, "socket is not registered".into(), false).encode());
@@ -518,10 +616,13 @@ pub(super) fn op_ws_connect(
     let egress = socket_egress(|| own_container_port(&context, &url));
     // No cell means a Worker socket: the isolate polls it, so register the
     // queue here on the JS thread and track it against the running request.
+    if ws_claim(scope, &context, id, "WebSocket").is_err() {
+        return;
+    }
     let pull = cell.is_empty().then(|| {
         let (pull_tx, pull_rx) = ws_pull_channel();
-        ws_pull_register(id, pull_rx);
-        ws_track_request_socket(id);
+        ws_pull_register(id, pull_rx, Arc::downgrade(&context));
+        ws_track_request_socket(&context, id);
         pull_tx
     });
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -590,10 +691,19 @@ pub(super) fn op_ws_bind_target(
         Ok(facet) => facet,
         Err(error) => return loader_throw(scope, &error),
     };
+    let context = event_context(scope);
+    if ws_claim(scope, &context, id, "WebSocket").is_err() {
+        return;
+    }
+    // The target is another object's socket, so only the single-use token
+    // minted when its 101 reached this script can join it.
+    if target.tunnel.is_some() || !ws_spend_bind_token(&target, &context) {
+        return loader_throw(scope, "WebSocket target was not handed to this caller");
+    }
     let (pull_tx, pull_rx) = ws_pull_channel();
-    ws_pull_register(id, pull_rx);
+    ws_pull_register(id, pull_rx, Arc::downgrade(&context));
     if cell.is_empty() {
-        ws_track_request_socket(id);
+        ws_track_request_socket(&context, id);
     }
     // Registered here, on the JS thread, so a frame sent between this op and
     // the pipe task buffers as a pending frame instead of being dropped for
@@ -646,6 +756,12 @@ pub(super) fn op_ws_accept(
         .map(|n| n.value() as u64)
         .unwrap_or(0);
     let cell = args.get(1).to_rust_string_lossy(scope);
+    let context = event_context(scope);
+    if own_socket_cell(scope, &cell, "acceptWebSocket").is_err()
+        || ws_claim(scope, &context, id, "acceptWebSocket").is_err()
+    {
+        return;
+    }
     // Tags are how `state.getWebSockets(tag)` finds this socket again after a
     // hibernation, so a silent default accepted the socket untagged and the
     // Worker could not address it by tag; only a bare `getWebSockets()` still
@@ -682,6 +798,7 @@ pub(super) fn op_ws_accept(
                 pending: Vec::new(),
                 auto_response_at: None,
                 facet: None,
+                handoff: WsHandoff::default(),
             });
         replaced_regular_scope
     };
@@ -701,6 +818,12 @@ pub(super) fn op_ws_accept_regular(
         .map(|n| n.value() as u64)
         .unwrap_or(0);
     let cell = args.get(1).to_rust_string_lossy(scope);
+    let context = event_context(scope);
+    if own_socket_cell(scope, &cell, "acceptWebSocket").is_err()
+        || ws_claim(scope, &context, id, "acceptWebSocket").is_err()
+    {
+        return;
+    }
     let inserted = {
         let registry = ws_registry();
         let mut registry = registry.lock().unwrap();
@@ -714,6 +837,7 @@ pub(super) fn op_ws_accept_regular(
                 pending: Vec::new(),
                 auto_response_at: None,
                 facet: None,
+                handoff: WsHandoff::default(),
             });
             true
         } else {
@@ -731,6 +855,9 @@ pub(super) fn op_ws_list(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let cell = args.get(0).to_rust_string_lossy(scope);
+    if own_socket_cell(scope, &cell, "getWebSockets").is_err() {
+        return;
+    }
     let tag = args.get(1);
     let tag = if tag.is_undefined() || tag.is_null() {
         None
@@ -774,6 +901,9 @@ pub(super) fn op_ws_attachment_set(
         scope.throw_exception(exception);
         return;
     };
+    if !ws_may_use(&event_context(scope), id) {
+        return;
+    }
     if let Some(meta) = ws_registry().lock().unwrap().metadata.get_mut(&id) {
         meta.attachment = Some(attachment.to_vec());
     }
@@ -785,6 +915,9 @@ pub(super) fn op_ws_auto_response_set(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let cell = args.get(0).to_rust_string_lossy(scope);
+    if own_socket_cell(scope, &cell, "setWebSocketAutoResponse").is_err() {
+        return;
+    }
     let request = args.get(1);
     if request.is_null() || request.is_undefined() {
         ws_auto_responses().lock().unwrap().remove(&cell);
@@ -803,6 +936,9 @@ pub(super) fn op_ws_auto_response_get(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let cell = args.get(0).to_rust_string_lossy(scope);
+    if own_socket_cell(scope, &cell, "getWebSocketAutoResponse").is_err() {
+        return;
+    }
     let pair = ws_auto_responses().lock().unwrap().get(&cell).cloned();
     let json = match pair {
         Some((request, response)) => serde_json::to_string(&[request, response]).unwrap(),
@@ -820,12 +956,16 @@ pub(super) fn op_ws_auto_response_ts(
         .to_integer(scope)
         .map(|n| n.value() as u64)
         .unwrap_or(0);
-    let stamped = ws_registry()
-        .lock()
-        .unwrap()
-        .metadata
-        .get(&id)
-        .and_then(|meta| meta.auto_response_at);
+    let stamped = ws_may_use(&event_context(scope), id)
+        .then(|| {
+            ws_registry()
+                .lock()
+                .unwrap()
+                .metadata
+                .get(&id)
+                .and_then(|meta| meta.auto_response_at)
+        })
+        .flatten();
     match stamped {
         Some(ms) => rv.set(v8::Number::new(scope, ms).into()),
         None => rv.set(v8::null(scope).into()),

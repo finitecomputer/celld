@@ -71,7 +71,12 @@ multicast or broadcast addresses or `localhost`, and a name it marks `!` is
 refused whatever it resolves to, a public address included. Another node's
 internal listener stays shut unless a listed network holds that node's
 address: list the intranet's hosts and networks, never the fleet's private
-network.
+network. `CELLD_EGRESS_SERVICES` (fork) opens one more thing beside it: the
+operator's own services on this machine, each a host and a port, such as a
+single node's sign-in service and code store on loopback. A listed host
+reaches its listed ports alone, its own addresses included; every other
+port of it, and every other loopback or own address, stays refused, so the
+internal listener and anything else on the machine stay shut.
 
 A root in `CELLD_EXTRA_CA_FILE` can vouch for any host name that a Worker
 reaches, as a root in the bundled Mozilla store can. Add only a CA that you
