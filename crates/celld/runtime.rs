@@ -1407,15 +1407,7 @@ impl RuntimeManager {
         // the streams this answers again, with any that opened before.
         self.facets.stopping(cell, epoch);
         if let Some(engine) = crate::container::engine_if_ready() {
-            // Only an idle eviction keeps the cell on this node, so only it
-            // keeps the container: the next activation here reconnects.
-            let release = match &mode {
-                StopMode::Evict {
-                    preserve_local: true,
-                    ..
-                } => crate::container::Release::Keep,
-                _ => crate::container::Release::Destroy,
-            };
+            let release = container_release(&mode, crate::container::keep_containers());
             engine.release(cell, release).await;
         }
         let mut stopped = Vec::new();
@@ -1765,7 +1757,7 @@ impl RuntimeManager {
             // turn (`Answer::Alarm`), so the snapshot and the delta it replied
             // with are already final and nothing below reads the drive's
             // position. The drive itself runs on, because a completed cell
-            // event keeps its pending I/O (`completed_cell_event`), exactly as
+            // event keeps its pending I/O (`keeps_cell_io`), exactly as
             // it does after a fetch answers. Waiting for it here held the
             // core in `AlarmState::Firing` until the leftover I/O ended or the
             // operation deadline expired the firing, so an `alarm()` that left
@@ -1782,7 +1774,30 @@ impl RuntimeManager {
                 // final isolate turn. The event reply is itself held behind
                 // every wake-entry arm, so waiting for the drive makes that
                 // final cache authoritative before the core sees completion.
-                let final_write = drive.await.expect("cell alarm drive task panicked")?;
+                //
+                // That final turn comes once the event's leftover I/O ends.
+                // A handler that answered, and whose wake entry then failed to
+                // write, reaches here with its work done and perhaps a timer
+                // it never cleared, which the handler budget no longer bounds.
+                // The core holds the alarm firing until this returns, and no
+                // operation deadline watches a firing (logic's
+                // `arm_operation_deadlines`), so the wait gets the handler
+                // budget. Past it the leftover work is retired, as a shutdown
+                // retires it, and the final turn runs at once.
+                let mut drive = drive;
+                let joined = match crate::asyncrt::timeout(
+                    crate::engine_api::handler_budget(),
+                    &mut drive,
+                )
+                .await
+                {
+                    Ok(joined) => joined,
+                    Err(_) => {
+                        js::abort_request_for_shutdown(request_id);
+                        drive.await
+                    }
+                };
+                let final_write = joined.expect("cell alarm drive task panicked")?;
                 // The drive completed its final isolate turn before this
                 // branch. Its alarm cache is therefore authoritative even
                 // when the handler failed: `Some` is the automatic retry or
@@ -2534,6 +2549,16 @@ async fn wake(ops: &mut Ops, entry: &mut js::InFlight, budget: Duration) -> Wake
                     None => continue,
                 }
             };
+            // fork: the cancellation is read on every pass, not only when the
+            // tick wins. Work that keeps finishing sooner than the tick, a
+            // short interval, would otherwise keep a lifecycle cancellation
+            // unseen for good: a node's stop, or an alarm's retired leftovers
+            // (`fire_alarm`).
+            if let Some(cancelled) = take_cancellation_wake(Some(request_id)) {
+                if matches!(cancelled, Wake::Cancelled { shutdown: true }) {
+                    return cancelled;
+                }
+            }
             let next = if ops.is_empty() {
                 asyncrt::sleep(CANCELLATION_TICK).await;
                 None
@@ -2549,11 +2574,6 @@ async fn wake(ops: &mut Ops, entry: &mut js::InFlight, budget: Duration) -> Wake
             };
             if let Some(next) = next {
                 return next;
-            }
-            if let Some(cancelled) = take_cancellation_wake(Some(request_id)) {
-                if matches!(cancelled, Wake::Cancelled { shutdown: true }) {
-                    return cancelled;
-                }
             }
             continue;
         };
@@ -3648,5 +3668,21 @@ fn install_container_specs(generation: &Generation) {
     }
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         handle.spawn(crate::container::prewarm());
+    }
+}
+
+/// What becomes of a cell's container as the cell stops on this node
+/// (`stop_cell`). Only an idle eviction keeps the cell on this node, so only
+/// it keeps the container: the next activation here reconnects. fork
+/// (FIN-1077): a node that keeps its containers (`keep_containers`) keeps
+/// it whatever the stop (its handoff as the node stops, which SIGINT and
+/// SIGTERM begin, a rebase, a discard): its object adopts it again, here
+/// or in the node's next process, and one nobody adopts is reaped by name.
+/// A container its object destroys is destroyed by the object, never here.
+pub(crate) fn container_release(mode: &StopMode, keep: bool) -> crate::container::Release {
+    match mode {
+        StopMode::Evict { preserve_local: true, .. } => crate::container::Release::Keep,
+        _ if keep => crate::container::Release::Keep,
+        _ => crate::container::Release::Destroy,
     }
 }

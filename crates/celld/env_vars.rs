@@ -233,6 +233,7 @@ pub fn validate() -> anyhow::Result<()> {
     for name in [
         "CELLD_CLOUD",
         "CELLD_EGRESS_PUBLIC_ONLY",
+        "CELLD_KEEP_CONTAINERS",
         "CELLD_LTX_COMPACTION",
         "CELLD_LTX_PAGED",
         "CELLD_TRUST_FORWARDED_HEADERS",
@@ -246,6 +247,7 @@ pub fn validate() -> anyhow::Result<()> {
         "CELLD_DEPLOY_POLL_S",
         "CELLD_FETCH_TIMEOUT_S",
         "CELLD_HANDLER_BUDGET_S",
+        "CELLD_HTTP_STREAM_IDLE_S",
         "CELLD_IDLE_EVICT_S",
         "CELLD_LOG_PIPELINE",
         "CELLD_LTX_COMPACTIONS",
@@ -273,6 +275,7 @@ pub fn validate() -> anyhow::Result<()> {
         "CELLD_ADMISSION_WAIT_MS",
         "CELLD_ALARM_RESIDENT_MS",
         "CELLD_ASSET_CACHE_BYTES",
+        "CELLD_CACHE_API_MAX_BYTES",
         "CELLD_DEPLOY_MAX_AGE_S",
         "CELLD_LOCAL_CACHE_MAX_BYTES",
         "CELLD_LTX_TRUNCATE_PAGES",

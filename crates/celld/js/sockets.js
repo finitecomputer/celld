@@ -58,6 +58,16 @@
 
   class Socket {
     constructor(opening, secureTransport, allowHalfOpen, startTlsInfo) {
+      // The request that opens the socket, as the host names it: the one
+      // whose TCP ops the host answers (js/tcp.rs). Every entry point of the
+      // socket and its two streams refuses another request's call before
+      // the call reaches them, opening or open, so the owner's streams stay
+      // usable.
+      const request = __io_context_id();
+      const foreign = () => __io_context_id() === request
+        ? undefined
+        : new TypeError("Cannot perform I/O on behalf of a different request.");
+      Object.defineProperty(this, "_foreign", { value: foreign });
       this._secureTransport = secureTransport;
       this._allowHalfOpen = allowHalfOpen;
       this._startTlsInfo = startTlsInfo; // null once used or unusable
@@ -128,6 +138,9 @@
         abort() {},
       });
 
+      for (const stream of [this._readable, this._writable])
+        Object.defineProperty(stream, "_guard", { value: foreign });
+
       // A failed connection fails everything the socket exposes.
       opening.catch((error) => {
         this._closing = true;
@@ -158,6 +171,8 @@
     }
 
     async close() {
+      const refused = this._foreign();
+      if (refused) throw refused;
       if (this._closing) return this._closed;
       this._closing = true;
       try {
@@ -178,6 +193,8 @@
     }
 
     startTls(options = undefined) {
+      const refused = this._foreign();
+      if (refused) throw refused;
       if (this._secureTransport === "on") {
         throw new TypeError("Cannot startTls on a TLS socket.");
       }

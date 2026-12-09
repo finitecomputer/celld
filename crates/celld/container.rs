@@ -30,9 +30,8 @@ pub use crate::container_krun::{answer_intercepted_websockets, InterceptBody, In
 use anyhow::anyhow;
 use bytes::Bytes;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
@@ -594,6 +593,10 @@ pub(crate) trait Backend: Send + Sync {
     fn kind(&self) -> &'static str;
     /// Reap every container of `node` a previous process left behind.
     async fn reap(&self, node: &str) -> anyhow::Result<()>;
+    /// fork: the names of every container of `node`, running or not, as
+    /// `running` and `remove` take them: what a previous process left
+    /// behind, kept for its objects to adopt (`keep_containers`).
+    async fn containers(&self, node: &str) -> anyhow::Result<Vec<String>>;
     /// What every start needs first (Docker: its bridges and the fence).
     async fn prepare(&self) -> anyhow::Result<()>;
     async fn has_image(&self, image: &str) -> anyhow::Result<bool>;
@@ -657,6 +660,54 @@ pub struct ContainerEngine {
     /// load the tar once.
     images: Mutex<HashMap<String, Arc<tokio::sync::Mutex<bool>>>>,
     cells: Mutex<HashMap<String, Arc<CellContainer>>>,
+    /// fork: what a previous process of this node left, kept
+    /// (`keep_containers`) for each object to adopt as it attaches; the
+    /// rest are reaped once `LEFTOVER_GRACE` passes (`reap_unclaimed`).
+    leftovers: Mutex<Leftovers>,
+    /// fork: a leftover's reap ended (`claim` waits for one under way).
+    reaped: tokio::sync::Notify,
+    /// fork: whether this node's containers outlive its process
+    /// (`keep_containers`, as connected).
+    keep: bool,
+    /// fork: the node's stop began (`stopping`). A kept container's
+    /// inactivity window that ends from then on leaves it running for the
+    /// node's next process, when the node keeps its containers.
+    stopping: std::sync::atomic::AtomicBool,
+}
+
+/// fork: the containers a previous process of this node left, by name: those
+/// no object has claimed yet, and those being reaped (now, or again later
+/// after a destroy not seen to end). An object whose own is being reaped
+/// waits for it (`claim`); no other does.
+#[derive(Default)]
+struct Leftovers {
+    unclaimed: BTreeSet<String>,
+    reaping: BTreeSet<String>,
+}
+
+/// fork: how long one leftover's destroy, and the look that it is gone, may
+/// take before the reap tries it again later (`LEFTOVER_RETRY`).
+const LEFTOVER_DESTROY_WAIT: Duration = Duration::from_secs(60);
+/// fork: how long the reap waits before trying again the leftovers it could
+/// not see gone.
+const LEFTOVER_RETRY: Duration = Duration::from_secs(60);
+
+/// fork: how long a kept leftover waits for its object to claim it before it
+/// is reaped. Past the platform's longest wait between two touches of an
+/// awake computer's container (its save bound, 30 minutes, after which its
+/// object saves and so attaches): a leftover still unclaimed then has no
+/// object that will want it (one deleted while the node was down).
+pub const LEFTOVER_GRACE: Duration = Duration::from_secs(45 * 60);
+
+/// fork: whether this node's containers outlive its process
+/// (`CELLD_KEEP_CONTAINERS=1`; validated at start, `env_vars`). A self-hosted
+/// box keeps them: an agent's computer holds work not yet saved, and a
+/// node that restarted after a crash finds it still running and adopts it
+/// (`attach`), instead of destroying it at connect and at exit as a node
+/// that starts clean does (`celld dev`'s default, and the fork's tests').
+pub fn keep_containers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::env_vars::flag("CELLD_KEEP_CONTAINERS", false).expect("validated CELLD_KEEP_CONTAINERS"))
 }
 
 /// Which engine `CELLD_CONTAINER_ENGINE` names.
@@ -823,7 +874,8 @@ pub async fn engine() -> anyhow::Result<Arc<ContainerEngine>> {
                 ),
                 EngineChoice::None => anyhow::bail!("this node runs no computers"),
             };
-            let engine = Arc::new(ContainerEngine::connect(backend, node, bucket).await?);
+            let engine = Arc::new(ContainerEngine::connect(backend, node, bucket, keep_containers()).await?);
+            engine.arm_leftover_reap(LEFTOVER_GRACE, LEFTOVER_RETRY);
             if engine.backend.reports_memory() {
                 // Ends when the engine does (the node's stop drops it).
                 let weak = Arc::downgrade(&engine);
@@ -855,6 +907,13 @@ pub async fn shutdown() {
     let Some(engine) = engine_if_ready() else {
         return;
     };
+    // fork: a node that keeps its containers leaves them for the next
+    // process's objects to adopt (`keep_containers`)
+    if keep_containers() {
+        tracing::info!(event = "container_shutdown_kept", "this node's containers outlive it, for its next process to adopt");
+        engine.backend.close();
+        return;
+    }
     if let Err(error) = engine.backend.reap(&engine.node).await {
         tracing::warn!(
             event = "container_shutdown_reap_failed",
@@ -1019,19 +1078,145 @@ impl ContainerEngine {
     /// containers still belong to cells it will own again, and a container
     /// whose object has lost track of it is a leak, so a restart starts
     /// clean. The next `start()` of each object creates a fresh one.
+    ///
+    /// fork: unless it `keep`s them (`keep_containers`): then each is kept
+    /// for its object to adopt as it attaches (a container's name is its
+    /// node's and its object's, `container_name`, so only its own object
+    /// ever claims it), and those no object claims within the grace are
+    /// reaped by name (`arm_leftover_reap`).
     async fn connect(
         backend: Arc<dyn Backend>,
         node: String,
         bucket: Option<crate::bucket::Bucket>,
+        keep: bool,
     ) -> anyhow::Result<Self> {
-        backend.reap(&node).await?;
+        let mut leftovers = Leftovers::default();
+        if keep {
+            leftovers.unclaimed = backend.containers(&node).await?.into_iter().collect();
+            tracing::info!(
+                event = "container_leftovers_kept",
+                count = leftovers.unclaimed.len(),
+                "a previous process's containers are kept, for their objects to adopt"
+            );
+        } else {
+            backend.reap(&node).await?;
+        }
         Ok(Self {
             backend,
             node,
             bucket,
             images: Mutex::new(HashMap::new()),
             cells: Mutex::new(HashMap::new()),
+            leftovers: Mutex::new(leftovers),
+            reaped: tokio::sync::Notify::new(),
+            keep,
+            stopping: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// fork (FIN-1077): the node's stop began (SIGINT, SIGTERM or a
+    /// shutdown request, as `main` leaves its serving loop). A node that
+    /// keeps its containers destroys none of them from now on: a kept
+    /// container's inactivity window that ends during the stop's handoff
+    /// leaves it for the next process, whose object adopts it or whose
+    /// leftovers' reap ends it.
+    pub fn stopping(&self) {
+        self.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// fork: the reap of the leftovers no object claims within `grace`,
+    /// armed once at connect; those it could not see gone are tried again
+    /// each `retry` until they are. Ends with the engine (a weak handle).
+    fn arm_leftover_reap(self: &Arc<Self>, grace: Duration, retry: Duration) {
+        if self.leftovers.lock().unwrap().unclaimed.is_empty() {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        asyncrt::spawn(async move {
+            asyncrt::sleep(grace).await;
+            // bounded: each pass ends what it can; it stops once none is left
+            loop {
+                let Some(engine) = weak.upgrade() else { return };
+                engine.reap_unclaimed(LEFTOVER_DESTROY_WAIT).await;
+                if engine.leftovers.lock().unwrap().reaping.is_empty() {
+                    return;
+                }
+                drop(engine);
+                asyncrt::sleep(retry).await;
+            }
+        });
+    }
+
+    /// fork: reaps every leftover no object has claimed, and every one an
+    /// earlier pass could not see gone, by name, one at a time. Each is
+    /// marked as being reaped just before its own destroy, so an object
+    /// that attaches meanwhile waits for its own alone (`claim`), then finds
+    /// it gone: it starts afresh, and no reap reaches what it starts. A
+    /// destroy is said only once the engine no longer runs it; one not seen
+    /// to end within `wait` (`LEFTOVER_DESTROY_WAIT`) stays marked, said,
+    /// for the next pass. Answers how many it saw gone.
+    async fn reap_unclaimed(&self, wait: Duration) -> usize {
+        let names: Vec<String> = {
+            let leftovers = self.leftovers.lock().unwrap();
+            // in name order, so one held at the engine holds up only those after it
+            leftovers.unclaimed.union(&leftovers.reaping).cloned().collect()
+        };
+        let mut gone = 0;
+        for name in names {
+            {
+                // still nobody's: an object that claimed it since keeps it
+                let mut leftovers = self.leftovers.lock().unwrap();
+                if !leftovers.unclaimed.remove(&name) && !leftovers.reaping.contains(&name) {
+                    continue;
+                }
+                leftovers.reaping.insert(name.clone());
+            }
+            let ended = asyncrt::timeout(wait, async {
+                self.backend.remove(&name).await;
+                // gone from the node's list, stopped ones too: a container
+                // only stopped (Docker's kill, its delete failed) still is
+                matches!(self.backend.containers(&self.node).await, Ok(list) if !list.contains(&name))
+            })
+            .await
+            .unwrap_or(false);
+            if ended {
+                tracing::warn!(
+                    event = "container_leftover_reaped",
+                    container = %name,
+                    "no object claimed this container a previous process left: destroyed"
+                );
+                self.leftovers.lock().unwrap().reaping.remove(&name);
+                self.reaped.notify_waiters();
+                gone += 1;
+            } else {
+                tracing::warn!(
+                    event = "container_leftover_reap_failed",
+                    container = %name,
+                    "a container a previous process left, claimed by no object, is not seen destroyed: tried again later"
+                );
+            }
+        }
+        gone
+    }
+
+    /// fork: `name` claimed by its object as it attaches: a kept leftover of
+    /// that name is never reaped from now on. One being reaped now is waited
+    /// for first (`reap_unclaimed`).
+    async fn claim(&self, name: &str) {
+        // bounded: each turn waits for one reap of this name, which ends
+        loop {
+            // made before the look, so a reap that ends between the two
+            // still wakes it (`Notify::notified`)
+            let reaped = self.reaped.notified();
+            {
+                let mut leftovers = self.leftovers.lock().unwrap();
+                if !leftovers.reaping.contains(name) {
+                    leftovers.unclaimed.remove(name);
+                    return;
+                }
+            }
+            reaped.await;
+        }
     }
 
     /// Make an image present in the engine, loading it from the bucket when
@@ -1073,6 +1258,11 @@ impl ContainerEngine {
     /// class with a spec; the object's `running` reads the answer.
     pub async fn attach(&self, scope: &str, class: &str) -> anyhow::Result<Arc<CellContainer>> {
         let spec = spec(class).ok_or_else(|| anyhow!("class {class} has no container"))?;
+        self.attach_with(scope, spec).await
+    }
+
+    /// `attach`, its class's spec found.
+    async fn attach_with(&self, scope: &str, spec: Arc<ContainerSpec>) -> anyhow::Result<Arc<CellContainer>> {
         let cell = {
             let mut cells = self.cells.lock().unwrap();
             let cell = cells.entry(scope.to_string()).or_insert_with(|| {
@@ -1094,6 +1284,9 @@ impl ContainerEngine {
             }
             cell.clone()
         };
+        // fork: its container, if a previous process left it, is its own
+        // now, never reaped as nobody's (`keep_containers`)
+        self.claim(&cell.name).await;
         let running = self.backend.running(&cell.name).await?;
         // A container this handle did not start, left running by an
         // earlier owner of the name: give it a run so `monitor()` has an
@@ -1624,6 +1817,11 @@ impl ContainerEngine {
                 let cell_ = cell.clone();
                 let sweeper = asyncrt::spawn(async move {
                     asyncrt::sleep(window).await;
+                    // fork: a node that keeps its containers leaves this one
+                    // for its next process once its stop began (`stopping`)
+                    if engine.keep && engine.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+                        return;
+                    }
                     engine.forget(&cell_).await;
                 });
                 if let Some(previous) = cell.state.lock().unwrap().sweeper.replace(sweeper) {
@@ -1679,6 +1877,7 @@ impl ContainerEngine {
         let started = self.backend.exec(&cell.name, &params).await?;
         let process = Arc::new(ExecProcess {
             id: next_exec_id(),
+            owner: cell.scope.clone(),
             pid: started.pid,
             pty,
             io: started.io,
@@ -1738,6 +1937,9 @@ pub(crate) struct ExecStarted {
 
 pub struct ExecProcess {
     pub id: u64,
+    /// The cell whose container runs the process, the only one whose events
+    /// may use it (`js::container`).
+    pub owner: String,
     pub pid: i64,
     pub pty: bool,
     io: Box<dyn ExecIo>,
@@ -1751,9 +1953,18 @@ fn processes() -> &'static Mutex<HashMap<u64, Arc<ExecProcess>>> {
     PROCESSES.get_or_init(Default::default)
 }
 
+/// A fresh process id: random, so no script finds another's process by
+/// counting; nonzero and below 2^53, exact as the JavaScript number it
+/// crosses as.
 fn next_exec_id() -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+    loop {
+        let mut bytes = [0_u8; 8];
+        getrandom::fill(&mut bytes).expect("the OS random source is available");
+        let id = u64::from_le_bytes(bytes) & ((1 << 53) - 1);
+        if id != 0 && !processes().lock().unwrap().contains_key(&id) {
+            return id;
+        }
+    }
 }
 
 pub fn process(id: u64) -> Option<Arc<ExecProcess>> {
@@ -1827,7 +2038,7 @@ pub(crate) fn node_prefix(node: &str) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     /// A point the fake engine holds a step at, when told to, until the
     /// test opens it: what forces an interleaving instead of racing for it.
@@ -1889,6 +2100,22 @@ pub(crate) mod tests {
         in_use_meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         /// How long a sampled report takes to be answered.
         in_use_delay: Mutex<Option<std::time::Duration>>,
+        /// fork: the containers the engine runs, by name (what a previous
+        /// process left; what a start makes), and what it was told to remove
+        /// and to start, in order. A removal can be held.
+        alive: Mutex<BTreeSet<String>>,
+        removed: Mutex<Vec<String>>,
+        started: Mutex<Vec<String>>,
+        removal: Gate,
+        /// Whether a removal leaves the container running (an engine that
+        /// failed it, its error dropped, as krun's `remove` does).
+        removal_fails: AtomicBool,
+        /// Whether a removal only stops the container, which stays listed
+        /// (Docker's kill, its delete then failed, the error dropped).
+        removal_stops_only: AtomicBool,
+        stopped: Mutex<BTreeSet<String>>,
+        /// Whether `reap` was asked.
+        reaped: AtomicBool,
     }
 
     impl Fake {
@@ -1923,7 +2150,12 @@ pub(crate) mod tests {
             "fake"
         }
         async fn reap(&self, _: &str) -> anyhow::Result<()> {
+            self.reaped.store(true, Ordering::SeqCst);
             Ok(())
+        }
+        async fn containers(&self, _: &str) -> anyhow::Result<Vec<String>> {
+            let alive = self.alive.lock().unwrap().clone();
+            Ok(alive.union(&self.stopped.lock().unwrap()).cloned().collect())
         }
         async fn prepare(&self) -> anyhow::Result<()> {
             Ok(())
@@ -1935,10 +2167,11 @@ pub(crate) mod tests {
         async fn load_image(&self, _: &str, _: Bytes) -> anyhow::Result<()> {
             Ok(())
         }
-        async fn running(&self, _: &str) -> anyhow::Result<Option<Address>> {
-            Ok(None)
+        async fn running(&self, name: &str) -> anyhow::Result<Option<Address>> {
+            Ok(self.alive.lock().unwrap().contains(name).then_some(Address::None))
         }
-        async fn create_and_start(&self, _: &str, launch: Launch) -> anyhow::Result<Address> {
+        async fn create_and_start(&self, name: &str, launch: Launch) -> anyhow::Result<Address> {
+            self.started.lock().unwrap().push(name.to_string());
             *self.launched.lock().unwrap() = launch.intercepts.clone();
             self.launch.pass().await;
             if let Some(refused) = self.refuses(&launch.intercepts) {
@@ -1953,7 +2186,21 @@ pub(crate) mod tests {
         async fn signal(&self, _: &str, _: u32) -> anyhow::Result<()> {
             Ok(())
         }
-        async fn remove(&self, _: &str) {}
+        async fn remove(&self, name: &str) {
+            self.removal.pass().await;
+            if self.removal_fails.load(Ordering::SeqCst) {
+                return;
+            }
+            if self.removal_stops_only.load(Ordering::SeqCst) {
+                if self.alive.lock().unwrap().remove(name) {
+                    self.stopped.lock().unwrap().insert(name.to_string());
+                }
+                return;
+            }
+            self.removed.lock().unwrap().push(name.to_string());
+            self.alive.lock().unwrap().remove(name);
+            self.stopped.lock().unwrap().remove(name);
+        }
         async fn exec(&self, _: &str, _: &ExecParams) -> anyhow::Result<ExecStarted> {
             let seen = self.installed.lock().unwrap().iter().map(|r| r.target.clone()).collect();
             self.seen_by_exec.lock().unwrap().push(seen);
@@ -2020,7 +2267,17 @@ pub(crate) mod tests {
     }
 
     async fn an_engine(fake: &Arc<Fake>) -> Arc<ContainerEngine> {
-        Arc::new(ContainerEngine::connect(fake.clone(), "node-a".into(), None).await.unwrap())
+        Arc::new(ContainerEngine::connect(fake.clone(), "node-a".into(), None, false).await.unwrap())
+    }
+
+    /// fork: an engine of a node that keeps its containers (`keep_containers`),
+    /// connecting to `fake` as it holds what a previous process left.
+    async fn a_keeping_engine(fake: &Arc<Fake>) -> Arc<ContainerEngine> {
+        Arc::new(ContainerEngine::connect(fake.clone(), "node-a".into(), None, true).await.unwrap())
+    }
+
+    fn box_spec() -> Arc<ContainerSpec> {
+        Arc::new(serde_json::from_value(json!({ "class_name": "Box", "images": { "base": "img" } })).unwrap())
     }
 
     fn start_img() -> StartParams {
@@ -2453,5 +2710,291 @@ pub(crate) mod tests {
             json!({"vcpu": 2.0, "memoryMib": 6144, "diskMb": 8000})
         );
         assert_eq!(Instance::Named("basic".into()).resources(), Some((0.25, 1 << 30)));
+    }
+
+    // fork (FIN-1077) Goal: a node that keeps its containers leaves what its
+    // last process ran for each object to adopt as it attaches, and reaps,
+    // by name, only those no object claimed. Valid: the object's own is
+    // adopted (running, never removed); invalid: one nobody claims is
+    // reaped. Replay: a second reap finds nothing. Restart: a node that
+    // starts clean reaps them all at connect, as before.
+    #[test]
+    fn a_keeping_node_adopts_what_its_last_process_left() {
+        rt().block_on(async {
+            let fake = Arc::new(Fake::default());
+            let (mine, nobodys) = (container_name("node-a", "Box:1"), container_name("node-a", "Box:gone"));
+            fake.alive.lock().unwrap().extend([mine.clone(), nobodys.clone()]);
+            let engine = a_keeping_engine(&fake).await;
+            assert!(!fake.reaped.load(Ordering::SeqCst), "nothing reaped at connect");
+            assert_eq!(fake.alive.lock().unwrap().len(), 2, "both kept");
+            let cell = engine.attach_with("Box:1", box_spec()).await.unwrap();
+            assert!(cell.running(), "its object finds it running: adopted");
+            assert_eq!(engine.reap_unclaimed(Duration::from_secs(5)).await, 1);
+            assert_eq!(*fake.removed.lock().unwrap(), vec![nobodys.clone()], "the unclaimed one alone");
+            assert!(fake.alive.lock().unwrap().contains(&mine), "the adopted one runs on");
+            assert_eq!(engine.reap_unclaimed(Duration::from_secs(5)).await, 0, "replay: none left");
+            // a node that starts clean, as celld dev does
+            let clean = Arc::new(Fake::default());
+            clean.alive.lock().unwrap().insert(mine.clone());
+            let engine = an_engine(&clean).await;
+            assert!(clean.reaped.load(Ordering::SeqCst), "reaped at connect");
+            assert_eq!(engine.reap_unclaimed(Duration::from_secs(5)).await, 0, "and keeps nothing to reap later");
+        });
+    }
+
+    // fork (FIN-1077) Goal: a leftover whose object is mid-start is never
+    // destroyed under it. An object that attached (claimed) before the
+    // reap, its start under way while the reap runs, keeps its container;
+    // and the grace's reap, armed, reaps only what is still unclaimed.
+    #[test]
+    fn a_leftover_claimed_before_its_reap_is_never_reaped() {
+        rt().block_on(async {
+            let fake = Arc::new(Fake::default());
+            let mine = container_name("node-a", "Box:1");
+            fake.alive.lock().unwrap().insert(mine.clone());
+            let engine = a_keeping_engine(&fake).await;
+            let cell = engine.attach_with("Box:1", box_spec()).await.unwrap();
+            // its object starts again (a new run) while the reap runs
+            fake.launch.hold();
+            let starting = {
+                let (engine, cell) = (engine.clone(), cell.clone());
+                asyncrt::spawn(async move {
+                    let run = cell.begin_run();
+                    engine.start(&cell, run, start_img()).await
+                })
+            };
+            fake.launch.reached().await;
+            assert_eq!(engine.reap_unclaimed(Duration::from_secs(5)).await, 0, "claimed: not reaped");
+            fake.launch.open();
+            starting.await.unwrap().expect("its start ends");
+            assert!(fake.removed.lock().unwrap().is_empty(), "nothing removed under it");
+            // armed with a short grace: nothing unclaimed, nothing reaped
+            engine.arm_leftover_reap(Duration::from_millis(10), Duration::from_millis(10));
+            asyncrt::sleep(Duration::from_millis(100)).await;
+            assert!(fake.removed.lock().unwrap().is_empty());
+        });
+    }
+
+    // fork (FIN-1077) Goal: an object that attaches while its own leftover is
+    // being reaped (it went unclaimed through the grace) waits for that reap,
+    // then finds nothing running, so it starts afresh, and no reap reaches
+    // the container it then starts. Method: the removal held at the engine.
+    #[test]
+    fn an_object_attaching_during_its_leftovers_reap_starts_afresh() {
+        rt().block_on(async {
+            let fake = Arc::new(Fake::default());
+            let mine = container_name("node-a", "Box:1");
+            fake.alive.lock().unwrap().insert(mine.clone());
+            let engine = a_keeping_engine(&fake).await;
+            fake.removal.hold();
+            let reaping = {
+                let engine = engine.clone();
+                asyncrt::spawn(async move { engine.reap_unclaimed(Duration::from_secs(5)).await })
+            };
+            fake.removal.reached().await;
+            let attached = Arc::new(AtomicBool::new(false));
+            let attaching = {
+                let (engine, attached) = (engine.clone(), attached.clone());
+                asyncrt::spawn(async move {
+                    let cell = engine.attach_with("Box:1", box_spec()).await;
+                    attached.store(true, Ordering::SeqCst);
+                    cell
+                })
+            };
+            asyncrt::sleep(Duration::from_millis(100)).await;
+            assert!(!attached.load(Ordering::SeqCst), "its attach waits for the reap of its name");
+            fake.removal.open();
+            assert_eq!(reaping.await.unwrap(), 1);
+            let cell = attaching.await.unwrap().unwrap();
+            assert!(!cell.running(), "gone: nothing to adopt");
+            let run = cell.begin_run();
+            engine.start(&cell, run, start_img()).await.expect("a fresh start");
+            assert!(cell.running());
+            assert_eq!(*fake.removed.lock().unwrap(), vec![mine.clone()], "removed once, before its start");
+            assert_eq!(*fake.started.lock().unwrap(), vec![mine.clone()], "then started afresh");
+        });
+    }
+
+    // fork (FIN-1077) Goal: a leftover its object adopted never stands in for
+    // a newer start: an object that wants a fresh run (an asleep computer
+    // waking from its newest save: the platform's Computer object adopts
+    // only a start its lifecycle says runs, and destroys whatever runs
+    // before a new one) destroys it, and its start makes a new container,
+    // whose run is not the adopted one's.
+    #[test]
+    fn an_adopted_leftover_gives_way_to_its_objects_new_start() {
+        rt().block_on(async {
+            let fake = Arc::new(Fake::default());
+            let mine = container_name("node-a", "Box:1");
+            fake.alive.lock().unwrap().insert(mine.clone());
+            let engine = a_keeping_engine(&fake).await;
+            let cell = engine.attach_with("Box:1", box_spec()).await.unwrap();
+            assert!(cell.running(), "adopted");
+            let adopted_run = cell.state.lock().unwrap().run;
+            engine.destroy(&cell).await.unwrap();
+            assert!(!cell.running(), "destroyed by its object");
+            let run = cell.begin_run();
+            engine.start(&cell, run, start_img()).await.expect("a new start");
+            assert!(run > adopted_run && cell.running(), "a new run");
+            assert_eq!(*fake.removed.lock().unwrap(), vec![mine.clone()]);
+            assert_eq!(*fake.started.lock().unwrap(), vec![mine.clone()], "made anew, after the stale one went");
+        });
+    }
+
+    // fork (FIN-1077) Goal: a node that keeps its containers never destroys
+    // one as its cell stops on it, whatever the stop: its handoff as the
+    // node stops (SIGINT and SIGTERM begin one), a rebase, a close, a
+    // discard. One that starts clean destroys it but on an idle eviction
+    // that keeps the cell here, as before.
+    #[test]
+    fn a_keeping_node_keeps_a_cells_container_whatever_its_stop() {
+        use crate::engine_api::StopMode;
+        let modes = || {
+            vec![
+                (StopMode::Evict { preserve_local: true, abandon: None }, Release::Keep),
+                (StopMode::Evict { preserve_local: false, abandon: None }, Release::Destroy),
+                (StopMode::Rebase, Release::Destroy),
+                (StopMode::CloseInPlace, Release::Destroy),
+                (StopMode::Discard, Release::Destroy),
+            ]
+        };
+        for (mode, clean) in modes() {
+            assert_eq!(crate::runtime::container_release(&mode, false), clean, "starting clean");
+            assert_eq!(crate::runtime::container_release(&mode, true), Release::Keep, "keeping");
+        }
+    }
+
+    // fork (FIN-1077) Goal: once its node's stop began, a node that keeps
+    // its containers destroys none: a kept container whose object's
+    // inactivity window ends during the stop's handoff is left for the next
+    // process to adopt. Before the stop, and on a node that starts clean,
+    // the window still ends it, as its object asked.
+    #[test]
+    fn a_keeping_node_destroys_nothing_once_its_stop_began() {
+        rt().block_on(async {
+            for (keep, stopping, kept) in [(true, true, true), (true, false, false), (false, true, false)] {
+                let fake = Arc::new(Fake::default());
+                let mine = container_name("node-a", "Box:1");
+                fake.alive.lock().unwrap().insert(mine.clone());
+                let engine = if keep { a_keeping_engine(&fake).await } else { an_engine(&fake).await };
+                let cell = engine.attach_with("Box:1", box_spec()).await.unwrap();
+                assert!(cell.running(), "adopted");
+                cell.set_inactivity(Duration::from_millis(10));
+                if stopping {
+                    engine.stopping();
+                }
+                engine.release("Box:1", Release::Keep).await;
+                // bounded: twenty of its windows
+                asyncrt::sleep(Duration::from_millis(200)).await;
+                assert_eq!(fake.alive.lock().unwrap().contains(&mine), kept, "keeping {keep}, its stop begun {stopping}");
+            }
+        });
+    }
+
+    // fork (FIN-1077) Goal: a leftover its engine only stopped (Docker's
+    // kill, its delete then failed, the error dropped) is never said
+    // destroyed: still listed, it stays marked, and the next pass deletes it.
+    #[test]
+    fn a_leftover_only_stopped_is_tried_again() {
+        rt().block_on(async {
+            let fake = Arc::new(Fake::default());
+            let left = container_name("node-a", "Box:1");
+            fake.alive.lock().unwrap().insert(left.clone());
+            let engine = a_keeping_engine(&fake).await;
+            fake.removal_stops_only.store(true, Ordering::SeqCst);
+            assert_eq!(engine.reap_unclaimed(Duration::from_secs(5)).await, 0, "stopped, still listed");
+            assert!(fake.stopped.lock().unwrap().contains(&left));
+            assert!(engine.leftovers.lock().unwrap().reaping.contains(&left), "still marked");
+            fake.removal_stops_only.store(false, Ordering::SeqCst);
+            assert_eq!(engine.reap_unclaimed(Duration::from_secs(5)).await, 1, "deleted");
+            assert!(engine.leftovers.lock().unwrap().reaping.is_empty());
+        });
+    }
+
+    // fork (FIN-1077) Goal: the armed reap tries a leftover again, pass
+    // after pass, while its engine fails the destroy, and stops once it is
+    // seen gone.
+    #[test]
+    fn the_armed_reap_tries_again_until_its_leftover_is_gone() {
+        rt().block_on(async {
+            let fake = Arc::new(Fake::default());
+            let left = container_name("node-a", "Box:1");
+            fake.alive.lock().unwrap().insert(left.clone());
+            let engine = a_keeping_engine(&fake).await;
+            fake.removal_fails.store(true, Ordering::SeqCst);
+            engine.arm_leftover_reap(Duration::from_millis(10), Duration::from_millis(10));
+            // bounded: a few passes' time
+            asyncrt::sleep(Duration::from_millis(100)).await;
+            assert!(fake.alive.lock().unwrap().contains(&left), "its engine fails the destroy");
+            fake.removal_fails.store(false, Ordering::SeqCst);
+            // bounded: five seconds
+            let deadline = asyncrt::mono_ms() + 5_000;
+            while fake.alive.lock().unwrap().contains(&left) && asyncrt::mono_ms() < deadline {
+                asyncrt::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(!fake.alive.lock().unwrap().contains(&left), "tried again: gone");
+            assert!(engine.leftovers.lock().unwrap().reaping.is_empty());
+        });
+    }
+
+    // fork (FIN-1077) Goal: a leftover whose destroy is not seen to end (an
+    // engine that failed it, the error dropped; or one that never answers)
+    // is never said destroyed: it stays marked, its own object waits for
+    // it, and the next pass tries it again until it is gone. Another
+    // object, whose own leftover waits its turn in the same pass, adopts it
+    // at once meanwhile: the reap marks one name at a time.
+    #[test]
+    fn a_leftover_not_seen_destroyed_is_tried_again() {
+        rt().block_on(async {
+            let fake = Arc::new(Fake::default());
+            // the pass takes names in order: the first is the one held
+            let mut scopes = [("Box:1", container_name("node-a", "Box:1")), ("Box:2", container_name("node-a", "Box:2"))];
+            scopes.sort_by(|a, b| a.1.cmp(&b.1));
+            let [(stuck_scope, stuck), (other_scope, other)] = scopes;
+            fake.alive.lock().unwrap().insert(stuck.clone());
+            let engine = a_keeping_engine(&fake).await;
+            fake.removal_fails.store(true, Ordering::SeqCst);
+            assert_eq!(engine.reap_unclaimed(Duration::from_secs(5)).await, 0, "not seen gone");
+            assert!(fake.alive.lock().unwrap().contains(&stuck));
+            assert!(engine.leftovers.lock().unwrap().reaping.contains(&stuck), "still marked, for the next pass");
+            // the next pass: its destroy held at the engine, the other
+            // leftover waiting its turn behind it
+            fake.removal_fails.store(false, Ordering::SeqCst);
+            fake.alive.lock().unwrap().insert(other.clone());
+            engine.leftovers.lock().unwrap().unclaimed.insert(other.clone());
+            fake.removal.hold();
+            let pass = {
+                let engine = engine.clone();
+                asyncrt::spawn(async move { engine.reap_unclaimed(Duration::from_secs(5)).await })
+            };
+            fake.removal.reached().await;
+            let theirs = engine.attach_with(other_scope, box_spec()).await.unwrap();
+            assert!(theirs.running(), "the other object adopts its own at once");
+            let attached = Arc::new(AtomicBool::new(false));
+            let attaching = {
+                let (engine, attached) = (engine.clone(), attached.clone());
+                asyncrt::spawn(async move {
+                    let cell = engine.attach_with(stuck_scope, box_spec()).await;
+                    attached.store(true, Ordering::SeqCst);
+                    cell
+                })
+            };
+            asyncrt::sleep(Duration::from_millis(100)).await;
+            assert!(!attached.load(Ordering::SeqCst), "its own object waits");
+            fake.removal.open();
+            assert_eq!(pass.await.unwrap(), 1, "the held one, seen gone; the claimed one skipped");
+            let cell = attaching.await.unwrap().unwrap();
+            assert!(!cell.running(), "gone, so its object starts afresh");
+            assert!(fake.alive.lock().unwrap().contains(&other), "the adopted one never reaped");
+            // an engine that never answers: the pass ends at its wait
+            fake.alive.lock().unwrap().insert("celld-x-never".into());
+            engine.leftovers.lock().unwrap().unclaimed.insert("celld-x-never".into());
+            fake.removal.hold();
+            fake.removal.open.send_replace(false);
+            let t0 = asyncrt::mono_ms();
+            assert_eq!(engine.reap_unclaimed(Duration::from_millis(100)).await, 0, "a destroy past its wait");
+            assert!(asyncrt::mono_ms() - t0 < 3_000, "ended at its wait");
+            assert!(engine.leftovers.lock().unwrap().reaping.contains("celld-x-never"));
+        });
     }
 }

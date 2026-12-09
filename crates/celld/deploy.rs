@@ -19,7 +19,8 @@ use crate::protocol::{
     ModuleKind, ModuleRef, QueueConsumerAttachment, QueueConsumerConfig, QueueConsumerDeployment,
     Rollout, RunWorkerFirst, FEATURE_ASSETS_V1, FEATURE_CONTAINERS_V1, FEATURE_CRON_V1,
     FEATURE_D1_V1, FEATURE_KV_V1, FEATURE_PYTHON_WORKERS_V1, FEATURE_QUEUES_V1, FEATURE_R2_V1,
-    FEATURE_SECRETS_STORE_V1, FEATURE_SERVICE_STAND_INS_V1, FEATURE_SQLITE_VEC_V1,
+    FEATURE_DURABLE_OBJECT_SCRIPT_NAME_V1, FEATURE_SECRETS_STORE_V1, FEATURE_SERVICE_STAND_INS_V1,
+    FEATURE_SQLITE_VEC_V1,
     FEATURE_WASM_V1, FEATURE_WORKFLOWS_V1, QUEUE_CONSUMER_ATTACHMENT_SCHEMA_VERSION,
 };
 use anyhow::{anyhow, bail, Context};
@@ -345,6 +346,8 @@ struct Project {
     /// Set when `main` is a `.py` file: the Python behavior its
     /// compatibility date and flags select.
     python: Option<python::PythonCompat>,
+    /// fork: a `durable_objects` binding names another script's class.
+    binds_other_scripts_objects: bool,
 }
 
 /// The two Wrangler bundling knobs that celld forwards to esbuild.
@@ -551,9 +554,10 @@ impl Built {
                         let sqlite = self.manifest.sqlite_classes.iter().any(|c| c == class);
                         Some((
                             format!("env.{name} ({class})"),
-                            match sqlite {
-                                true => "Durable Object (SQLite)".to_string(),
-                                false => "Durable Object".to_string(),
+                            match binding.get("script_name").and_then(Value::as_str) {
+                                Some(owner) => format!("Durable Object (defined in {owner})"),
+                                None if sqlite => "Durable Object (SQLite)".to_string(),
+                                None => "Durable Object".to_string(),
                             },
                         ))
                     }
@@ -619,7 +623,7 @@ fn gzipped(modules: &[(String, Vec<u8>)]) -> usize {
     encoder.finish().map(|out| out.len()).unwrap_or_default()
 }
 
-pub fn build(options: &Options) -> anyhow::Result<Built> {
+pub async fn build(options: &Options) -> anyhow::Result<Built> {
     let config_path = resolve_config(options.config.clone())?;
     let root = config_path
         .parent()
@@ -640,25 +644,14 @@ pub fn build(options: &Options) -> anyhow::Result<Built> {
     // `ctx.container` that never runs, and builds, pulls and saves no image:
     // `ctx.container.images` is empty there.
     let runs_containers = crate::container::runs_containers();
+    let mut builder = ImageBuilder::for_build(options.local_images);
+    let resolved = resolve_declared(&project.containers, &root, platform.as_deref(), runs_containers, &mut builder).await;
+    // The builder's VM goes whether or not a build failed.
+    let finished = builder.finish().await;
+    let resolved = resolved?;
+    finished?;
     let mut container_specs: Vec<ContainerSpec> = Vec::new();
-    for decl in &project.containers {
-        let image = decl
-            .image
-            .as_deref()
-            .filter(|_| runs_containers)
-            .map(|image| resolve_image(&root, image, platform.as_deref()))
-            .transpose()?;
-        let images = decl
-            .images
-            .iter()
-            .filter(|_| runs_containers)
-            .map(|(name, image)| {
-                Ok((
-                    name.clone(),
-                    resolve_named_image(&root, image, platform.as_deref())?,
-                ))
-            })
-            .collect::<anyhow::Result<BTreeMap<_, _>>>()?;
+    for (decl, (image, images)) in project.containers.iter().zip(resolved) {
         container_specs.push(ContainerSpec {
             class_name: decl.class_name.clone(),
             image,
@@ -825,6 +818,9 @@ pub fn build(options: &Options) -> anyhow::Result<Built> {
             if project.stand_ins.services > 0 {
                 features.push(FEATURE_SERVICE_STAND_INS_V1.to_string());
             }
+            if project.binds_other_scripts_objects {
+                features.push(FEATURE_DURABLE_OBJECT_SCRIPT_NAME_V1.to_string());
+            }
             features
         },
         raw_metadata: project.metadata,
@@ -873,6 +869,81 @@ fn run_engine(args: &[&str], what: &str) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+/// fork: what builds a deployment's images: Docker's CLI, as upstream; or,
+/// for a dev node on the krun engine (`celld dev` with
+/// `CELLD_CONTAINER_ENGINE=krun:<socket>`), BuildKit in a microVM of that
+/// engine, which loads each image into it (`krun_build`), so the machine
+/// needs no Docker. A fleet deploy saves each image's tar to the bucket,
+/// which only Docker's build writes here.
+enum ImageBuilder {
+    Docker,
+    Krun(Box<crate::krun_build::Builder>),
+}
+
+impl ImageBuilder {
+    fn for_build(local_images: bool) -> Self {
+        match crate::container::EngineChoice::parse(std::env::var("CELLD_CONTAINER_ENGINE").ok().as_deref()) {
+            Ok(crate::container::EngineChoice::Krun(socket)) if local_images => {
+                Self::Krun(Box::new(crate::krun_build::Builder::new(&socket)))
+            }
+            _ => Self::Docker,
+        }
+    }
+
+    async fn finish(self) -> anyhow::Result<()> {
+        match self {
+            Self::Docker => Ok(()),
+            Self::Krun(builder) => builder.finish().await,
+        }
+    }
+
+    async fn build(&mut self, label: &str, spec: &crate::krun_build::Spec) -> anyhow::Result<String> {
+        match self {
+            Self::Docker => content_reference(&docker_build(spec)?),
+            Self::Krun(builder) => builder.build(label, spec).await,
+        }
+    }
+
+    async fn pull(&mut self, image: &str, platform: Option<&str>) -> anyhow::Result<String> {
+        if let Some(resolved) = already_resolved(image) {
+            return Ok(resolved);
+        }
+        match self {
+            Self::Docker => docker_pull(image, platform),
+            Self::Krun(builder) => builder.pull(image).await,
+        }
+    }
+}
+
+/// Each container class's images, resolved (`resolve_image`,
+/// `resolve_named_image`): none for nodes that run no container. fork:
+/// registry images first, then builds: on the krun engine a pull runs a VM
+/// of the engine's own, which an engine with room for the builder alone
+/// would refuse beside it.
+async fn resolve_declared(
+    containers: &[ContainerDecl],
+    root: &Path,
+    platform: Option<&str>,
+    runs_containers: bool,
+    builder: &mut ImageBuilder,
+) -> anyhow::Result<Vec<(Option<String>, BTreeMap<String, String>)>> {
+    let mut resolved: Vec<(Option<String>, BTreeMap<String, String>)> = vec![(None, BTreeMap::new()); containers.len()];
+    if !runs_containers {
+        return Ok(resolved);
+    }
+    for pulls in [true, false] {
+        for (decl, (image, images)) in containers.iter().zip(resolved.iter_mut()) {
+            if let Some(declared) = decl.image.as_deref().filter(|d| pulls != is_dockerfile(root, d)) {
+                *image = Some(resolve_image(root, declared, platform, builder).await?);
+            }
+            for (name, declared) in decl.images.iter().filter(|(_, d)| pulls == d.dockerfile.is_none()) {
+                images.insert(name.clone(), resolve_named_image(root, name, declared, platform, builder).await?);
+            }
+        }
+    }
+    Ok(resolved)
+}
+
 /// The fleet reference of the image a `containers[].image` names: build
 /// the Dockerfile, or pull the reference, then tag the result by its
 /// content. A platform pins the build and the pull to the nodes'
@@ -885,49 +956,50 @@ fn run_engine(args: &[&str], what: &str) -> anyhow::Result<String> {
 /// bucket. The layer digests and the image config are stable across such
 /// builds, so their hash names the image everywhere: in the manifest, in
 /// the bucket key, and as the tag every engine holds it under.
-fn resolve_image(root: &Path, image: &str, platform: Option<&str>) -> anyhow::Result<String> {
+async fn resolve_image(
+    root: &Path,
+    image: &str,
+    platform: Option<&str>,
+    builder: &mut ImageBuilder,
+) -> anyhow::Result<String> {
     if let Some(resolved) = already_resolved(image) {
         return Ok(resolved);
     }
     if is_dockerfile(root, image) {
-        let id = build_image(root, image, None, &BTreeMap::new(), platform)?;
-        return content_reference(&id);
+        let spec = build_spec(root, image, None, &BTreeMap::new(), platform);
+        return builder.build(image, &spec).await;
     }
-    pull_image(image, platform)
+    builder.pull(image, platform).await
 }
 
 /// One named image of `containers[].images`.
-fn resolve_named_image(
+async fn resolve_named_image(
     root: &Path,
+    name: &str,
     image: &ImageDecl,
     platform: Option<&str>,
+    builder: &mut ImageBuilder,
 ) -> anyhow::Result<String> {
     match (&image.dockerfile, &image.image) {
         (Some(dockerfile), None) => {
-            let id = build_image(
-                root,
-                dockerfile,
-                image.build_context.as_deref(),
-                &image.build_vars,
-                platform,
-            )?;
-            content_reference(&id)
+            let spec = build_spec(root, dockerfile, image.build_context.as_deref(), &image.build_vars, platform);
+            builder.build(name, &spec).await
         }
-        (None, Some(reference)) => pull_image(reference, platform),
+        (None, Some(reference)) => builder.pull(reference, platform).await,
         _ => bail!("a named image is one of `dockerfile` and `image`"),
     }
 }
 
-/// `docker build` of `dockerfile` (relative to the project) in `context`
+/// The build of `dockerfile` (relative to the project) in `context`
 /// (relative to the project; the Dockerfile's directory by default), with
-/// `vars` as build arguments; the built image's id.
-fn build_image(
+/// `vars` as build arguments.
+fn build_spec(
     root: &Path,
     dockerfile: &str,
     context: Option<&str>,
     vars: &BTreeMap<String, String>,
     platform: Option<&str>,
-) -> anyhow::Result<String> {
+) -> crate::krun_build::Spec {
     let path = root.join(dockerfile);
     let context = match context {
         Some(context) => root.join(context),
@@ -937,14 +1009,25 @@ fn build_image(
             .map(Path::to_path_buf)
             .unwrap_or_else(|| root.to_path_buf()),
     };
-    let path = path.display().to_string();
-    let context = context.display().to_string();
-    let build_args: Vec<String> = vars
+    crate::krun_build::Spec {
+        dockerfile: path,
+        context,
+        vars: vars.clone(),
+        platform: platform.map(str::to_string),
+    }
+}
+
+/// `docker build` of `spec`; the built image's id.
+fn docker_build(spec: &crate::krun_build::Spec) -> anyhow::Result<String> {
+    let path = spec.dockerfile.display().to_string();
+    let context = spec.context.display().to_string();
+    let build_args: Vec<String> = spec
+        .vars
         .iter()
         .flat_map(|(name, value)| ["--build-arg".to_string(), format!("{name}={value}")])
         .collect();
     let mut args = vec!["build", "-q"];
-    if let Some(platform) = platform {
+    if let Some(platform) = &spec.platform {
         args.extend(["--platform", platform]);
     }
     args.extend(build_args.iter().map(String::as_str));
@@ -954,10 +1037,7 @@ fn build_image(
 
 /// An image reference pulled (unless already held for this machine) and
 /// named by its content.
-fn pull_image(image: &str, platform: Option<&str>) -> anyhow::Result<String> {
-    if let Some(resolved) = already_resolved(image) {
-        return Ok(resolved);
-    }
+fn docker_pull(image: &str, platform: Option<&str>) -> anyhow::Result<String> {
     let platform_args = platform
         .map(|platform| vec!["--platform", platform])
         .unwrap_or_default();
@@ -1027,7 +1107,10 @@ fn resolve_fence_image(platform: Option<&str>) -> anyhow::Result<String> {
     let context = tempfile::tempdir().context("fence image build context")?;
     std::fs::write(context.path().join("Dockerfile"), FENCE_DOCKERFILE)
         .context("write fence Dockerfile")?;
-    resolve_image(context.path(), "Dockerfile", platform).context("build the celld-fence image")
+    let spec = build_spec(context.path(), "Dockerfile", None, &BTreeMap::new(), platform);
+    docker_build(&spec)
+        .and_then(|id| content_reference(&id))
+        .context("build the celld-fence image")
 }
 
 /// Save the image to the bucket under its content key unless it is there.
@@ -1587,6 +1670,12 @@ fn read_project(path: &Path, root: &Path, overrides: &VarOverrides) -> anyhow::R
     // written by the control plane describe a deployment the same way.
     let mut bindings = Vec::new();
     let mut do_classes = Vec::new();
+    // fork: the classes this script binds from another script (`script_name`),
+    // each with the script that declares it. Their objects are that script's:
+    // this one hosts none and never runs their code, so they stay out of
+    // `do_classes`, and the node resolves each owner when it loads the
+    // deployment (`generation::check_cross_script_classes`).
+    let mut cross_script: BTreeMap<String, String> = BTreeMap::new();
     for binding in object
         .get("durable_objects")
         .and_then(|value| value.get("bindings"))
@@ -1602,12 +1691,63 @@ fn read_project(path: &Path, root: &Path, overrides: &VarOverrides) -> anyhow::R
             .get("class_name")
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow!("durable object binding {name} has no `class_name`"))?;
-        do_classes.push(class_name.to_string());
+        let owner = match binding.get("script_name") {
+            None => None,
+            // Wrangler's own name for the script: its own class, as on Cloudflare.
+            Some(Value::String(owner)) if *owner == script_name => None,
+            Some(Value::String(owner)) if valid_script_name(owner) => Some(owner.clone()),
+            Some(Value::String(owner)) => bail!(
+                "durable object binding {name} names script {owner:?}, which is not a script \
+                 name: 1 to {MAX_SCRIPT_NAME_BYTES} bytes of lowercase ASCII letters, digits, \
+                 or internal hyphens"
+            ),
+            Some(_) => bail!("durable object binding {name} `script_name` must be a string"),
+        };
+        let Some(owner) = owner else {
+            do_classes.push(class_name.to_string());
+            bindings.push(json!({
+                "type": "durable_object_namespace",
+                "name": name,
+                "class_name": class_name,
+            }));
+            continue;
+        };
+        // A cell is addressed by its class alone (`{class}:{id}`), so one
+        // deployment has one script per class name.
+        if let Some(other) = cross_script.insert(class_name.to_string(), owner.clone()) {
+            if other != owner {
+                bail!(
+                    "durable object class {class_name} is bound from both script {other:?} and \
+                     script {owner:?}; celld addresses an object by its class, so one deployment \
+                     declares each class name once"
+                );
+            }
+        }
         bindings.push(json!({
             "type": "durable_object_namespace",
             "name": name,
             "class_name": class_name,
+            "script_name": owner,
         }));
+    }
+    if let Some((class, owner)) = cross_script
+        .iter()
+        .find(|(class, _)| do_classes.contains(*class))
+    {
+        bail!(
+            "durable object class {class} is bound both as this Worker's own and from script \
+             {owner:?}; celld addresses an object by its class, so one deployment declares each \
+             class name once"
+        );
+    }
+    if let Some((class, owner)) = cross_script
+        .iter()
+        .find(|(class, _)| sqlite_classes.contains(*class))
+    {
+        bail!(
+            "`migrations` names {class}, which this Worker binds from script {owner:?}; that \
+             script's migrations declare its objects"
+        );
     }
     let services = match object.get("services") {
         None => &[][..],
@@ -1655,7 +1795,11 @@ fn read_project(path: &Path, root: &Path, overrides: &VarOverrides) -> anyhow::R
     // any `d1_databases`: the harness registers its own `__D1Database` class
     // in every isolate, so a durable_objects binding naming it would silently
     // resolve to the D1 database cell instead of the user's class.
-    if let Some(class) = do_classes.iter().find(|class| is_reserved_class(class)) {
+    if let Some(class) = do_classes
+        .iter()
+        .chain(cross_script.keys())
+        .find(|class| is_reserved_class(class))
+    {
         bail!("`{class}` is a runtime class; rename the Durable Object class");
     }
     for database in d1_databases {
@@ -2125,6 +2269,7 @@ fn read_project(path: &Path, root: &Path, overrides: &VarOverrides) -> anyhow::R
     }
     if main.is_none()
         && (!do_classes.is_empty()
+            || !cross_script.is_empty()
             || !sqlite_classes.is_empty()
             || service_count > 0
             || declared_vars
@@ -2204,6 +2349,7 @@ fn read_project(path: &Path, root: &Path, overrides: &VarOverrides) -> anyhow::R
         stand_ins,
         containers,
         python,
+        binds_other_scripts_objects: !cross_script.is_empty(),
     })
 }
 
@@ -3567,5 +3713,115 @@ mod stand_in_tests {
             .map(|i| json!({ "binding": format!("S{i}"), "store_id": "s", "secret_name": format!("s{i}") }))
             .collect();
         assert!(read(json!({ "secrets_store_secrets": many })).unwrap_err().to_string().contains("more than 128"));
+    }
+}
+
+// fork: a `durable_objects` binding whose `script_name` names another script.
+#[cfg(test)]
+mod cross_script_tests {
+    use super::*;
+
+    fn build_config(config: Value) -> anyhow::Result<Built> {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("wrangler.json"), config.to_string()).unwrap();
+        std::fs::write(dir.path().join("index.js"), "export default { fetch() { return new Response('x'); } };").unwrap();
+        std::fs::create_dir(dir.path().join("public")).unwrap();
+        std::fs::write(dir.path().join("public/a.txt"), "a").unwrap();
+        // fork: `build` is async (the krun engine's image builder)
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(build(&Options {
+            config: Some(dir.path().join("wrangler.json")),
+            bucket: None,
+            endpoint: None,
+            region: None,
+            dry_run: true,
+            json: false,
+            vars: VarOverrides::default(),
+            local_images: true,
+            named: false,
+        }))
+    }
+
+    fn binder(bindings: Value) -> Value {
+        json!({
+            "name": "binder",
+            "main": "index.js",
+            "compatibility_date": "2026-01-01",
+            "no_bundle": true,
+            "durable_objects": { "bindings": bindings }
+        })
+    }
+
+    // Goal: a binding to another script's class is that script's, in
+    // Wrangler's upload metadata, and not this script's own class; the
+    // deployment requires the feature, so a node that predates it refuses
+    // it; naming the script's own name is its own class, as on Cloudflare.
+    // Each config celld cannot address unambiguously is refused, saying why.
+    // Replay: built twice, the same.
+    #[test]
+    fn another_scripts_class_is_bound_not_declared() {
+        let config = binder(json!([
+            { "name": "COUNTER", "class_name": "Counter", "script_name": "owner" },
+            { "name": "AGAIN", "class_name": "Counter", "script_name": "owner" },
+            { "name": "MINE", "class_name": "Mine", "script_name": "binder" }
+        ]));
+        for _ in 0..2 {
+            let built = build_config(config.clone()).unwrap();
+            assert_eq!(built.manifest.do_classes, ["Mine"]);
+            assert!(
+                built.manifest.required_features.iter().any(|f| f == FEATURE_DURABLE_OBJECT_SCRIPT_NAME_V1),
+                "{:?}",
+                built.manifest.required_features
+            );
+            assert_eq!(
+                built.manifest.raw_metadata["bindings"],
+                json!([
+                    { "type": "durable_object_namespace", "name": "COUNTER", "class_name": "Counter", "script_name": "owner" },
+                    { "type": "durable_object_namespace", "name": "AGAIN", "class_name": "Counter", "script_name": "owner" },
+                    { "type": "durable_object_namespace", "name": "MINE", "class_name": "Mine" }
+                ])
+            );
+            assert!(built.bindings().contains(&("env.COUNTER (Counter)".to_string(), "Durable Object (defined in owner)".to_string())));
+        }
+        let own = build_config(binder(json!([{ "name": "MINE", "class_name": "Mine" }]))).unwrap();
+        assert!(!own.manifest.required_features.iter().any(|f| f == FEATURE_DURABLE_OBJECT_SCRIPT_NAME_V1));
+        assert!(crate::protocol::validate_required_features(&[FEATURE_DURABLE_OBJECT_SCRIPT_NAME_V1.to_string()]).is_ok());
+
+        let mut migrated = binder(json!([{ "name": "C", "class_name": "Counter", "script_name": "owner" }]));
+        migrated["migrations"] = json!([{ "tag": "v1", "new_sqlite_classes": ["Counter"] }]);
+        let refused = [
+            (binder(json!([{ "name": "C", "class_name": "Counter", "script_name": 7 }])), "`script_name` must be a string"),
+            (binder(json!([{ "name": "C", "class_name": "Counter", "script_name": "Not_A_Script" }])), "which is not a script name"),
+            (binder(json!([{ "name": "C", "class_name": "Counter", "script_name": "" }])), "which is not a script name"),
+            (
+                binder(json!([
+                    { "name": "C", "class_name": "Counter", "script_name": "owner" },
+                    { "name": "D", "class_name": "Counter", "script_name": "other" }
+                ])),
+                "bound from both script \"owner\" and script \"other\"",
+            ),
+            (
+                binder(json!([
+                    { "name": "C", "class_name": "Counter", "script_name": "owner" },
+                    { "name": "D", "class_name": "Counter" }
+                ])),
+                "bound both as this Worker's own and from script \"owner\"",
+            ),
+            (migrated, "`migrations` names Counter, which this Worker binds from script \"owner\""),
+            (binder(json!([{ "name": "C", "class_name": D1_CLASS, "script_name": "owner" }])), "is a runtime class"),
+            (
+                json!({
+                    "name": "binder",
+                    "compatibility_date": "2026-01-01",
+                    "assets": { "directory": "public" },
+                    "durable_objects": { "bindings": [{ "name": "C", "class_name": "Counter", "script_name": "owner" }] }
+                }),
+                "an asset-only project cannot declare Worker bindings",
+            ),
+        ];
+        for (config, says) in refused {
+            let e = format!("{:#}", build_config(config).err().expect("refused"));
+            assert!(e.contains(says), "{says:?} in {e:?}");
+        }
     }
 }

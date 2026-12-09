@@ -38,11 +38,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Only targets with a pinned V8 archive (.cargo/config.toml); celld's
-        # build refuses the others (docs/v8.md).
+        # Only targets with a pinned V8 archive; celld's build refuses the
+        # others (docs/v8.md). Each builds on its own machine against its own
+        # pin, as fresh-build.yml does: x86_64's is .cargo/config.toml, a
+        # plain `cargo build`; aarch64's is .cargo/<target>.toml, given with
+        # --config. aarch64 is a self-hosted box's on Apple silicon (a Lima
+        # VM, Debian 13); ubuntu-24.04's glibc (2.39) is older than Debian
+        # 13's (2.41), so the binary runs there.
         include:
           - runner: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
+            cargo: cargo
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            cargo: cargo --config .cargo/aarch64-unknown-linux-gnu.toml
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:
@@ -53,7 +62,7 @@ jobs:
           set -euo pipefail
           rustup toolchain install "$RUST_VERSION" --profile minimal
           rustup default "$RUST_VERSION"
-          cargo build --release --locked
+          ${{ matrix.cargo }} build --release --locked
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/celld/Cargo.toml | head -1)
           target/release/celld --version | grep -F "$version"
 
@@ -134,7 +143,8 @@ jobs:
           cp LICENSE NOTICE assets/
           cd assets
           for target in \
-            x86_64-unknown-linux-gnu; do
+            x86_64-unknown-linux-gnu \
+            aarch64-unknown-linux-gnu; do
             test -f "celld-$target.gz"
           done
 
@@ -191,7 +201,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # amd64 only: arm64 has no pinned V8 archive (docs/v8.md).
+        # amd64 only: the arm64 binary is released, its image is not built.
         include:
           - runner: ubuntu-22.04
             platform: linux/amd64
