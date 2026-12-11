@@ -609,7 +609,7 @@ impl Core {
                 Ok(result) => break result,
                 Err(Error::AlreadyExists { .. } | Error::Precondition { .. }) if !adopted => {
                     adopted = true;
-                    prev = self.adopt(live, &name, prev.as_ref()).await?;
+                    prev = self.adopt(live, location, prev.as_ref()).await?;
                     match (&mode, &prev) {
                         (PutMode::Create, Some(_)) => return Err(Error::AlreadyExists { path: name, source: "the object already exists".into() }),
                         (PutMode::Update(version), current) if current.as_ref().and_then(|c| c.etag.as_deref()) != version.e_tag.as_deref() || current.is_none() => {
@@ -659,9 +659,11 @@ impl Core {
     /// open is no write of this home's: refused, as before. An older version
     /// of the home's own put back is believed the same way: strict
     /// anti-rollback is a team question (FIN-622).
-    async fn adopt(&self, live: &Arc<Live>, name: &str, stale: Option<&Entry>) -> object_store::Result<Option<Entry>> {
-        let location = Path::from(name);
-        let meta = match self.inner.head(&location).await {
+    async fn adopt(&self, live: &Arc<Live>, location: &Path, stale: Option<&Entry>) -> object_store::Result<Option<Entry>> {
+        // The key as the bucket holds it, escaped once: `Path::from` on it
+        // would escape a `%` again and ask for another key.
+        let name = location.as_ref();
+        let meta = match self.inner.head(location).await {
             Ok(meta) => Some(meta),
             Err(Error::NotFound { .. }) => None,
             Err(error) => return Err(error),
@@ -676,7 +678,7 @@ impl Core {
                 if meta.e_tag.is_some() && stale.is_some_and(|s| s.etag == meta.e_tag) {
                     return Ok(stale.cloned());
                 }
-                let Some((salt, size)) = self.authentic(&location, name, &meta).await? else {
+                let Some((salt, size)) = self.authentic(location, name, &meta).await? else {
                     return Err(sealed_error(SealError::Tampered { name: name.to_string(), why: "the bucket's version is not the index's, and it does not open under this home's key".into() }));
                 };
                 let entry = Entry {
@@ -684,7 +686,10 @@ impl Core {
                     size,
                     etag: meta.e_tag.clone(),
                     version: meta.version.clone(),
-                    modified_ms: meta.last_modified.timestamp_millis(),
+                    // The node's clock, as for any write: the bucket's
+                    // Last-Modified is the bucket's to say, and it decides
+                    // `onlyIf` time conditions.
+                    modified_ms: crate::asyncrt::wall_ms(),
                     // An adopted version's attributes went with its commit: its
                     // last ones stand.
                     attributes: stale.map(|s| s.attributes.clone()).unwrap_or_default(),
@@ -922,7 +927,7 @@ impl Core {
                     if live.entries.lock().expect("index").get(&name) != Some(&entry) {
                         continue;
                     }
-                    match self.adopt(live, &name, Some(&entry)).await? {
+                    match self.adopt(live, location, Some(&entry)).await? {
                         Some(_) => continue,
                         None => return Err(not_found(&name)),
                     }
