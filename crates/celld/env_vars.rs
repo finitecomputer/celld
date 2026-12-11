@@ -258,6 +258,7 @@ pub fn validate() -> anyhow::Result<()> {
         "CELLD_MAX_OUTBOUND_WEBSOCKETS",
         "CELLD_MAX_REQUEST_BODY_BYTES",
         "CELLD_MAX_REQUESTS",
+        "CELLD_MEMORY_MB",
         "CELLD_RECOVERY_RETRY_MS",
         "CELLD_RECOVERY_RETRIES",
         "CELLD_MAX_STATELESS_ISOLATES",

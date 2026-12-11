@@ -1010,6 +1010,12 @@ impl State {
         self.shed_reason
     }
 
+    /// fork: the ceilings the latch decides against, for the line that says
+    /// why the node sheds.
+    pub fn pressure_config(&self) -> pressure::PressureConfig {
+        self.config.pressure
+    }
+
     /// Whether this node is currently shedding, for peers ranking it as a
     /// placement target. A node that says no while walking down invites the
     /// work it is trying to get rid of.

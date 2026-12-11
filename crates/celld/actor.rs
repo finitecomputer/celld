@@ -2668,9 +2668,10 @@ impl Actor {
             in_use_bytes: metrics.in_use_bytes,
             cgroup_working_set_bytes: metrics.cgroup_working_set_bytes,
             cgroup_current_bytes: metrics.cgroup_current_bytes,
-            // Containers run in sibling cgroups, so the sample above
-            // omits their memory; add what they reserve on this node.
-            container_reserved_bytes: crate::container::reserved_memory_bytes(),
+            // fork: the node's own memory alone. Its containers run in
+            // sibling cgroups and their engine admits them by its own
+            // budget, so they are no part of what the node sheds on
+            // (`celld_logic::pressure::Load`).
         };
         let now_mono_ms = crate::asyncrt::mono_ms();
         self.drive(Event::LoadSampled { load, now_mono_ms }, out);
@@ -2690,8 +2691,16 @@ impl Actor {
                 .into_iter()
                 .collect::<BTreeSet<_>>()
                 .len();
+            // fork: what the latch measured, and the lines it measured
+            // against, so the line says why on its own. `memory_bytes`
+            // is decided against `high_bytes`, `hard_bytes` against
+            // `rss_hard_bytes`: the node's own memory, no container's.
+            let ceilings = self.state.pressure_config();
+            let (memory_bytes, hard_bytes) = (load.memory_bytes(), load.hard_bytes());
             match reason {
                 Some(celld_logic::pressure::SHED_RSS_HARD) => tracing::warn!(
+                    hard_bytes,
+                    rss_hard_bytes = ceilings.rss_hard_bytes,
                     rss_bytes = load.rss_bytes,
                     in_use_bytes = load.in_use_bytes,
                     cgroup_working_set_bytes = load.cgroup_working_set_bytes,
@@ -2701,6 +2710,8 @@ impl Actor {
                 ),
                 Some(reason) => tracing::info!(
                     reason,
+                    memory_bytes,
+                    high_bytes = ceilings.high_bytes,
                     rss_bytes = load.rss_bytes,
                     in_use_bytes = load.in_use_bytes,
                     cgroup_working_set_bytes = load.cgroup_working_set_bytes,
@@ -2708,7 +2719,7 @@ impl Actor {
                     heaps,
                     "shedding"
                 ),
-                None => tracing::info!("no longer shedding"),
+                None => tracing::info!(memory_bytes, hard_bytes, "no longer shedding"),
             }
         }
         // Republish what peers rank this node by. The same numbers the
