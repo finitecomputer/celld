@@ -1063,12 +1063,28 @@ fn images_to_save(specs: &[crate::container::ContainerSpec], preloaded: &BTreeSe
     images
 }
 
-fn preloaded_images(decls: &[ContainerDecl], _specs: &[ContainerSpec]) -> BTreeSet<String> {
-    decls
-        .iter()
-        .flat_map(|decl| decl.image.iter().chain(decl.images.values().filter_map(|i| i.image.as_ref())))
-        .filter_map(|image| already_resolved(image))
-        .collect()
+/// The images a deployment need not save: each named by its content key
+/// (`already_resolved`) and by no declaration this deploy builds or pulls.
+/// One that another class builds or pulls here is saved, though a class
+/// names it by its key: a node that lacks it loads it from the bucket.
+fn preloaded_images(decls: &[ContainerDecl], specs: &[ContainerSpec]) -> BTreeSet<String> {
+    let (mut by_key, mut made_here) = (BTreeSet::new(), BTreeSet::new());
+    for (decl, spec) in decls.iter().zip(specs) {
+        // Each declared reference beside what it resolved to; a Dockerfile
+        // declares no reference.
+        let default = decl.image.as_deref().zip(spec.image.as_ref());
+        let named = decl
+            .images
+            .iter()
+            .filter_map(|(name, declared)| Some((declared.image.as_deref().unwrap_or_default(), spec.images.get(name)?)));
+        for (declared, resolved) in default.into_iter().chain(named) {
+            match already_resolved(declared) {
+                Some(_) => by_key.insert(resolved.clone()),
+                None => made_here.insert(resolved.clone()),
+            };
+        }
+    }
+    by_key.difference(&made_here).cloned().collect()
 }
 
 /// A reference that is already a content key (`celld-image:<sha256>`), as
