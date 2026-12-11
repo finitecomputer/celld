@@ -161,9 +161,24 @@ pub fn pressure_config_from_environment() -> anyhow::Result<celld_logic::pressur
     // Memory shedding is on by default: a node that runs into its memory ceiling
     // must give cells back, not be killed. The arithmetic lives in the core;
     // the shell supplies only the two facts it can read.
-    let config = celld_logic::pressure::PressureConfig::from_limits(
+    // fork: the memory the node may use is its share when `CELLD_MEMORY_MB`
+    // names one (a machine whose computers have an engine's budget of their
+    // own), never past what it detects.
+    let memory_bytes = celld_logic::pressure::node_memory_bytes(
+        crate::env_vars::positive::<u64>("CELLD_MEMORY_MB")?,
         total_memory_bytes(),
+    );
+    let config = celld_logic::pressure::PressureConfig::from_limits(
+        memory_bytes,
         crate::env_vars::optional::<u64>("CELLD_MAX_RSS_MB")?,
+    );
+    // fork: said once, so an operator reads the lines the node sheds on
+    // beside the shed line that names what it measured.
+    tracing::info!(
+        memory_bytes,
+        high_bytes = config.high_bytes,
+        rss_hard_bytes = config.rss_hard_bytes,
+        "memory pressure lines: the node's own memory alone"
     );
     if config.ceiling_above_cap() {
         tracing::warn!(
