@@ -744,6 +744,7 @@ async fn start_node(
         "CELLD_ADDR",
         "CELLD_ADVERTISE",
         "CELLD_BUCKET",
+        "CELLD_BUCKET_SEAL",
         "CELLD_CLOUD",
         "CELLD_INTERNAL_ADDR",
         "CELLD_TEST_BUCKET",
