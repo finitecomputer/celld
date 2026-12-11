@@ -368,6 +368,8 @@ TUNING:
   CELLD_MAX_ASSET_FILE_BYTES      Per-file asset limit (default: 25 MiB)
   CELLD_MAX_DYNAMIC_WORKER_CODE_BYTES  Loaded module total (default: 64 MiB)
   CELLD_PRESSURE_OWNERSHIP        release to rebalance, sticky to cache locally
+  CELLD_MEMORY_MB                 The memory the node may use, beside an engine with a
+                                  budget of its own (default: the machine's)
   CELLD_MAX_RSS_MB                Active-memory shed threshold (default: 80%; 0 disables)
   CELLD_ALARM_RESIDENT_MS         Near-alarm residency window
   CELLD_WAKER_TICK_MS             Orphan-alarm scan interval

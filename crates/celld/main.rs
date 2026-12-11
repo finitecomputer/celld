@@ -1423,7 +1423,12 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
             let Routed { request, route } = app
                 .request(scope.clone())
                 .await
-                .map_err(|error| anyhow::anyhow!("route RPC {scope}: {error:?}"))?;
+                // fork: a node with no room refuses an RPC in the same
+                // words as a fetch (`RoutedRequestError`, Cloudflare's)
+                .map_err(|error| match error {
+                    RequestError::CapacityExhausted => anyhow::Error::new(RoutedRequestError(error)),
+                    other => anyhow::anyhow!("route RPC {scope}: {other:?}"),
+                })?;
             let (node, addr, epoch, peer_protocol) = match route {
                 Route::Local => {
                     let local_request_id = local_dispatch_request_id(None);
