@@ -139,12 +139,15 @@ async fn copy(from: &Arc<dyn ObjectStore>, to: &Arc<dyn ObjectStore>, source: &O
     Ok(())
 }
 
-/// Refuses a sealed form that would hold the plain objects.
+/// Refuses a sealed form that would hold the plain objects: their own
+/// prefix, or one above it. Every source would be skipped as the sealed
+/// form's own, and the mark would say a migration of nothing is done.
 fn separate(from: &str, to: &str) -> anyhow::Result<()> {
-    let (_, from_name, _) = split_spec(from);
+    let (_, from_name, from_prefix) = split_spec(from);
     let (_, to_name, to_prefix) = split_spec(to);
-    if to_prefix.is_empty() && from_name == to_name {
-        bail!("--to names the plain bucket itself: give the sealed form a prefix of its own (s3://{to_name}/sealed)");
+    // Each prefix is whole parts, each ending in `/`.
+    if from_name == to_name && from_prefix.starts_with(&to_prefix) {
+        bail!("--to holds the plain objects of --from: give the sealed form a prefix of its own (s3://{to_name}/{from_prefix}sealed)");
     }
     Ok(())
 }
