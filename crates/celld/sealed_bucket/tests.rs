@@ -471,3 +471,22 @@ async fn a_write_or_delete_cut_short_is_adopted_not_refused() {
     let refused = read(&world.store(), home).await.unwrap_err();
     assert!(matches!(sealed(&refused), Some(SealError::Tampered { .. })), "{refused}");
 }
+
+// Goal: a name the bucket holds escaped (`{` is `%7B` in its key) is adopted
+// under that key, never another: its write cut short becomes the index's
+// version, not a delete of an object the bucket still holds.
+#[tokio::test]
+async fn an_escaped_name_cut_short_is_adopted_as_itself() {
+    let world = World::new();
+    let store = world.store();
+    let location = p("fleet/a{b}");
+    let name = location.to_string();
+    assert_ne!(name, "fleet/a{b}", "the key is escaped");
+    store.put(&location, PutPayload::from_static(b"v1")).await.unwrap();
+    let mut salt = [0u8; SALT_BYTES];
+    getrandom::fill(&mut salt).unwrap();
+    let sealed = seal::seal_object(&MasterKey::new(KEY).object(&name, &salt), &salt, b"v2");
+    world.bucket.put(&location, sealed.into()).await.unwrap();
+    let got = world.store().get(&location).await.unwrap().bytes().await.unwrap();
+    assert_eq!(got, "v2");
+}
