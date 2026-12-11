@@ -139,12 +139,20 @@ async fn copy(from: &Arc<dyn ObjectStore>, to: &Arc<dyn ObjectStore>, source: &O
     Ok(())
 }
 
-async fn migrate(from: &str, to: &str, region: &str, endpoint: Option<&str>) -> anyhow::Result<()> {
+/// Refuses a sealed form that would hold the plain objects.
+fn separate(from: &str, to: &str) -> anyhow::Result<()> {
     let (_, from_name, _) = split_spec(from);
     let (_, to_name, to_prefix) = split_spec(to);
     if to_prefix.is_empty() && from_name == to_name {
         bail!("--to names the plain bucket itself: give the sealed form a prefix of its own (s3://{to_name}/sealed)");
     }
+    Ok(())
+}
+
+async fn migrate(from: &str, to: &str, region: &str, endpoint: Option<&str>) -> anyhow::Result<()> {
+    separate(from, to)?;
+    let (_, from_name, _) = split_spec(from);
+    let (_, to_name, _) = split_spec(to);
     let plain = Bucket::open_unsealed(from, endpoint, region, None, Some("seal-migrate"))?;
     let sealed = crate::fleet::bucket_client(to, endpoint, region)?;
     let (plain_root, sealed_root) = (plain.path_of(""), sealed.path_of(""));
@@ -210,4 +218,20 @@ async fn check(spec: &str, region: &str, endpoint: Option<&str>) -> anyhow::Resu
     let head = crate::sealed_bucket::registered(name, &prefix).context("the bucket opened unsealed")?.commit_head().await?;
     note!("{spec}: {objects} objects, {bytes} bytes, every one opened under the index's version; the counter is at commit {}", head.seq);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    // Goal: the sealed form never holds the plain objects: not their own
+    // prefix, nor one above it. Otherwise every source is skipped as the
+    // sealed form's own, and the mark says a migration of nothing is done.
+    #[test]
+    fn the_sealed_form_never_holds_the_plain_objects() {
+        for (from, to) in [("s3://F", "s3://F"), ("s3://F/home", "s3://F/home"), ("s3://F/home/x", "s3://F/home"), ("s3://F/home", "s3://F")] {
+            assert!(super::separate(from, to).is_err(), "{from} -> {to}");
+        }
+        for (from, to) in [("s3://F", "s3://F/sealed"), ("s3://F/home", "s3://F/home/sealed"), ("s3://F/home", "s3://G/home"), ("s3://F/home", "s3://F/homes")] {
+            assert!(super::separate(from, to).is_ok(), "{from} -> {to}");
+        }
+    }
 }
