@@ -4588,6 +4588,13 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                         // At info with the chain: a failed tick closes the
                         // format gate, and a fleet run has to say why.
                         tracing::info!(event = "fleet_sample_failed", error = format!("{error:#}"));
+                        // A failed sample is retried at the format gate's own
+                        // interval, not a longer CELLD_FLEET_SAMPLE_MS: the
+                        // gate stays closed until a sample succeeds, and a
+                        // closed gate makes a takeover clone the whole cell.
+                        if sample_ms > FORMAT_GATE_SAMPLE_MS {
+                            tick.reset_after(std::time::Duration::from_millis(FORMAT_GATE_SAMPLE_MS));
+                        }
                         // A missing or in-flight refresh cannot keep granting
                         // format permission from an earlier fleet membership.
                         (now_ms, Vec::new())
