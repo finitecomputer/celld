@@ -666,14 +666,7 @@ pub async fn build(options: &Options) -> anyhow::Result<Built> {
     // the config names by its content key: that image was built and loaded
     // into the nodes' engines by another machine (`already_resolved`), so
     // this deploy, which may have no Docker CLI, has nothing to save.
-    let preloaded: BTreeSet<String> = project
-        .containers
-        .iter()
-        .filter(|_| runs_containers)
-        .flat_map(|decl| decl.image.iter().chain(decl.images.values().filter_map(|i| i.image.as_ref())))
-        .filter_map(|image| already_resolved(image))
-        .collect();
-    let images = images_to_save(&container_specs, &preloaded);
+    let images = images_to_save(&container_specs, &preloaded_images(&project.containers, &container_specs));
     if !container_specs.is_empty() {
         project.metadata["containers"] = json!(container_specs);
     }
@@ -1068,6 +1061,14 @@ fn images_to_save(specs: &[crate::container::ContainerSpec], preloaded: &BTreeSe
         }
     }
     images
+}
+
+fn preloaded_images(decls: &[ContainerDecl], _specs: &[ContainerSpec]) -> BTreeSet<String> {
+    decls
+        .iter()
+        .flat_map(|decl| decl.image.iter().chain(decl.images.values().filter_map(|i| i.image.as_ref())))
+        .filter_map(|image| already_resolved(image))
+        .collect()
 }
 
 /// A reference that is already a content key (`celld-image:<sha256>`), as
@@ -3648,6 +3649,37 @@ mod preloaded_image_tests {
         assert_eq!(already_resolved(&key), Some(key.clone()));
         assert_eq!(already_resolved("celld-image:short"), None);
         assert_eq!(images_to_save(&specs, &BTreeSet::new()), vec![key, built], "without it, every image once, in its class's order");
+    }
+
+    fn decl(images: &[(&str, &str)]) -> ContainerDecl {
+        ContainerDecl {
+            class_name: "Computer".into(),
+            image: None,
+            images: images
+                .iter()
+                .map(|(n, i)| {
+                    let declared = ImageDecl { dockerfile: None, image: Some(i.to_string()), build_context: None, build_vars: BTreeMap::new() };
+                    (n.to_string(), declared)
+                })
+                .collect(),
+            scheduling_policy: Some("durable_object".into()),
+            name: None,
+            instance_type: None,
+            max_instances: None,
+            runtime: None,
+        }
+    }
+
+    // An image one class names by its content key and another pulls or
+    // builds here is still saved: this deploy made it, and a node that lacks
+    // it loads it from the bucket. Named only by its key, it is not saved.
+    #[test]
+    fn an_image_pulled_here_is_saved_though_another_class_names_its_key() {
+        let key = format!("celld-image:{}", "a".repeat(64));
+        let decls = [decl(&[("hermes", &key)]), decl(&[("web", "registry.example/web:1")])];
+        let specs = [spec(&[("hermes", &key)]), spec(&[("web", &key)])];
+        assert_eq!(images_to_save(&specs, &preloaded_images(&decls, &specs)), vec![key.clone()]);
+        assert_eq!(images_to_save(&specs[..1], &preloaded_images(&decls[..1], &specs[..1])), Vec::<String>::new());
     }
 }
 
