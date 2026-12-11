@@ -32,7 +32,18 @@ pub fn local_request_error(failure: LocalRequestFailure) -> anyhow::Error {
 
 impl std::fmt::Display for RoutedRequestError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "route failed: {:?}", self.0)
+        match self.0 {
+            // fork: a node with no room to run the object says so in
+            // Cloudflare's words for an object that takes no more work now
+            // ("Durable Object is overloaded", its troubleshooting page), so
+            // a Worker written for Cloudflare reads this refusal as that one:
+            // nothing ran, and its caller may try again shortly
+            RequestError::CapacityExhausted => write!(
+                formatter,
+                "Durable Object is overloaded. The node has no room to run it now (route failed: CapacityExhausted)"
+            ),
+            other => write!(formatter, "route failed: {other:?}"),
+        }
     }
 }
 
@@ -412,4 +423,26 @@ pub fn local_response_stream(
             }
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Goal: a node out of room refuses in Cloudflare's overload words, so
+    /// the Worker that called the object tells its caller to try again; any
+    /// other refusal keeps its own name.
+    #[test]
+    fn a_node_out_of_room_refuses_as_cloudflare_does() {
+        let full = RoutedRequestError(RequestError::CapacityExhausted).to_string();
+        assert!(full.starts_with("Durable Object is overloaded."), "{full}");
+        assert!(
+            full.contains("CapacityExhausted"),
+            "the refusal's own name stays for operators: {full}"
+        );
+        assert_eq!(
+            RoutedRequestError(RequestError::NodeFenced).to_string(),
+            "route failed: NodeFenced"
+        );
+    }
 }

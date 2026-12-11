@@ -2719,11 +2719,7 @@ impl Actor {
                     heaps,
                     "shedding"
                 ),
-                None => tracing::info!(
-                    memory_bytes,
-                    hard_bytes,
-                    "no longer shedding"
-                ),
+                None => tracing::info!(memory_bytes, hard_bytes, "no longer shedding"),
             }
         }
         // Republish what peers rank this node by. The same numbers the
