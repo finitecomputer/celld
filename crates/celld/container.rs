@@ -648,11 +648,14 @@ struct Reattach {
     /// the container still runs (or its waits failing as soon as they are
     /// asked), before the run ends with the wait's error.
     max: Duration,
+    /// How long one ask may take: an engine that takes it and never
+    /// answers is asked again, the spell's bound still counting.
+    ask: Duration,
 }
 
 /// fork: a placer's restart takes seconds; one that fails and is mended by
 /// hand, minutes. Past this, a container nobody can reach counts as gone.
-const REATTACH: Reattach = Reattach { every: Duration::from_secs(1), max: Duration::from_secs(10 * 60) };
+const REATTACH: Reattach = Reattach { every: Duration::from_secs(1), max: Duration::from_secs(10 * 60), ask: Duration::from_secs(10) };
 
 /// fork: run `run`'s end, as its engine tells it. A wait that breaks is not
 /// that end: its connection was cut, as a restart of a placer in front of
@@ -662,12 +665,23 @@ const REATTACH: Reattach = Reattach { every: Duration::from_secs(1), max: Durati
 /// as celld's own restart takes a running container back (`attach`). The
 /// run ends with the wait's error once the engine says its container is
 /// gone, or once a spell of breaks has lasted `bounds.max`; and as
-/// destroyed once its object destroyed it meanwhile. Before, a cut wait
-/// read as the run's end while its VM ran on, and its object's next start
-/// was refused (409, already running): the computer could not wake.
+/// destroyed once its object destroyed it meanwhile. The run is looked at
+/// again after each ask: a destroy or a new start of its name meanwhile
+/// ends it, so it never follows a later run. Before, a cut wait read as
+/// the run's end while its VM ran on, and its object's next start was
+/// refused (409, already running): the computer could not wake.
 async fn held_wait(backend: &dyn Backend, cell: &CellContainer, run: u64, bounds: Reattach) -> Result<RunExit, String> {
     let (every_ms, max_ms) = (bounds.every.as_millis() as u64, bounds.max.as_millis() as u64);
     let mut spell: Option<u64> = None;
+    // The run's end, once its object destroyed it or started its name
+    // again: never followed past it.
+    let over = |error: &str| {
+        let state = cell.state.lock().unwrap();
+        if state.destroyed == Some(run) {
+            return Some(Ok(RunExit { code: 137, destroyed: true }));
+        }
+        (state.run != run).then(|| Err(error.to_string()))
+    };
     // Bounded per spell of breaks by `bounds.max` (each pass waits
     // `bounds.every` at least). Spells end only while the engine says the
     // container runs and a wait then holds: bounded by the run's life.
@@ -691,23 +705,22 @@ async fn held_wait(backend: &dyn Backend, cell: &CellContainer, run: u64, bounds
             );
         }
         let since = *spell.get_or_insert(broke);
-        // Bounded by `bounds.max`, checked before each ask.
+        // Bounded by `bounds.max`, checked before each ask, and each ask by
+        // `bounds.ask`.
         loop {
             asyncrt::sleep(bounds.every).await;
-            {
-                let state = cell.state.lock().unwrap();
-                if state.destroyed == Some(run) {
-                    return Ok(RunExit { code: 137, destroyed: true });
-                }
-                if state.run != run {
-                    return Err(error);
-                }
+            if let Some(end) = over(&error) {
+                return end;
             }
             if asyncrt::mono_ms().saturating_sub(since) >= max_ms {
                 return Err(format!("{error} (its waits broke for {} s)", bounds.max.as_secs()));
             }
-            match backend.running(&cell.name).await {
-                Ok(Some(_)) => {
+            let asked = asyncrt::timeout(bounds.ask, backend.running(&cell.name)).await;
+            if let Some(end) = over(&error) {
+                return end;
+            }
+            match asked {
+                Ok(Ok(Some(_))) => {
                     tracing::info!(
                         event = "container_wait_resumed",
                         cell = %cell.scope,
@@ -716,8 +729,8 @@ async fn held_wait(backend: &dyn Backend, cell: &CellContainer, run: u64, bounds
                     );
                     break;
                 }
-                Ok(None) => return Err(error),
-                Err(_) => continue,
+                Ok(Ok(None)) => return Err(error),
+                Ok(Err(_)) | Err(_) => continue,
             }
         }
     }
@@ -2040,6 +2053,9 @@ pub(crate) mod tests {
         exit: watch::Sender<Option<RunExit>>,
         down: AtomicBool,
         failing: AtomicBool,
+        /// Each `running` ask is taken and held until this is false again.
+        stalled: watch::Sender<bool>,
+        looked: AtomicU64,
     }
 
     impl Default for Waits {
@@ -2050,6 +2066,8 @@ pub(crate) mod tests {
                 exit: watch::channel(None).0,
                 down: AtomicBool::new(false),
                 failing: AtomicBool::new(false),
+                stalled: watch::channel(false).0,
+                looked: AtomicU64::new(0),
             }
         }
     }
@@ -2066,7 +2084,7 @@ pub(crate) mod tests {
                 if let Some(exit) = *exit.borrow_and_update() {
                     return Ok(exit);
                 }
-                tokio::select! {
+                crate::asyncrt::select! {
                     _ = cuts.changed() => return Err(anyhow!("connection closed before message completed")),
                     _ = exit.changed() => {}
                 }
@@ -2177,6 +2195,11 @@ pub(crate) mod tests {
             Ok(())
         }
         async fn running(&self, name: &str) -> anyhow::Result<Option<Address>> {
+            self.waits.looked.fetch_add(1, Ordering::SeqCst);
+            let mut stalled = self.waits.stalled.subscribe();
+            while *stalled.borrow_and_update() {
+                let _ = stalled.changed().await;
+            }
             if self.waits.down.load(Ordering::SeqCst) {
                 return Err(anyhow!("connect to the engine's socket: connection refused"));
             }
@@ -2528,16 +2551,37 @@ pub(crate) mod tests {
             fake.waits.cut();
             engine.destroy(&cell).await.unwrap();
             assert_eq!(ended_within(&cell, run).await, Ok(RunExit { code: 137, destroyed: true }));
+
+            // destroyed while its engine is asked, and the engine then says
+            // its name runs (a new start's): ended destroyed, never waiting
+            // on that later run
+            let fake = Arc::new(Fake::default());
+            let (engine, cell, run) = a_held_run(&fake).await;
+            fake.waits.stalled.send_replace(true);
+            fake.waits.cut();
+            for _ in 0..500 {
+                if fake.waits.looked.load(Ordering::SeqCst) > 0 {
+                    break;
+                }
+                asyncrt::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(fake.waits.looked.load(Ordering::SeqCst) > 0, "its engine asked");
+            engine.destroy(&cell).await.unwrap();
+            fake.alive.lock().unwrap().insert(cell.name.clone());
+            fake.waits.stalled.send_replace(false);
+            assert_eq!(ended_within(&cell, run).await, Ok(RunExit { code: 137, destroyed: true }));
+            assert_eq!(fake.waits.asked.load(Ordering::SeqCst), 1, "never held on the later run");
         });
     }
 
     // fork (FIN-1242) Goal: the take-back is bounded. An engine that never
-    // answers, and one whose every wait fails at once though it says the
-    // container runs, end the run with the wait's error at `max`.
+    // answers, one that takes each ask and never answers it, and one whose
+    // every wait fails at once though it says the container runs, end the
+    // run with the wait's error at `max`.
     #[test]
     fn a_wait_that_keeps_breaking_ends_its_run_at_its_bound() {
         rt().block_on(async {
-            let bounds = Reattach { every: Duration::from_millis(10), max: Duration::from_secs(1) };
+            let bounds = Reattach { every: Duration::from_millis(10), max: Duration::from_secs(1), ask: Duration::from_millis(50) };
             let fake = Arc::new(Fake::default());
             let cell = a_box();
             let run = cell.begin_run();
@@ -2549,6 +2593,12 @@ pub(crate) mod tests {
             assert!(outcome.as_ref().is_err_and(|e| e.contains("its waits broke for 1 s")), "{outcome:?}");
             assert!(asyncrt::mono_ms() - t0 >= 1000);
             fake.waits.down.store(false, Ordering::SeqCst);
+            fake.waits.stalled.send_replace(true);
+            let t0 = asyncrt::mono_ms();
+            let outcome = asyncrt::timeout(Duration::from_secs(5), held_wait(&*fake, &cell, run, bounds)).await.expect("ended, never held by an ask unanswered");
+            assert!(outcome.as_ref().is_err_and(|e| e.contains("its waits broke for 1 s")), "{outcome:?}");
+            assert!((1000..3000).contains(&(asyncrt::mono_ms() - t0)), "at its bound, though no ask was answered");
+            fake.waits.stalled.send_replace(false);
             let asked = fake.waits.asked.load(Ordering::SeqCst);
             let outcome = held_wait(&*fake, &cell, run, bounds).await;
             assert!(outcome.as_ref().is_err_and(|e| e.contains("supervisor is gone")), "{outcome:?}");
