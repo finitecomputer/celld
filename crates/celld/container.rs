@@ -637,6 +637,92 @@ const LEFTOVER_RETRY: Duration = Duration::from_secs(60);
 /// object that will want it (one deleted while the node was down).
 pub const LEFTOVER_GRACE: Duration = Duration::from_secs(45 * 60);
 
+/// fork: how a run whose wait broke takes its container back (`held_wait`).
+#[derive(Clone, Copy, Debug)]
+struct Reattach {
+    /// How often the engine is asked whether the container still runs; the
+    /// least time between two of the run's waits. A wait that held this
+    /// long before it broke begins a new spell of breaks.
+    every: Duration,
+    /// How long one spell of breaks may last, its engine not saying that
+    /// the container still runs (or its waits failing as soon as they are
+    /// asked), before the run ends with the wait's error.
+    max: Duration,
+}
+
+/// fork: a placer's restart takes seconds; one that fails and is mended by
+/// hand, minutes. Past this, a container nobody can reach counts as gone.
+const REATTACH: Reattach = Reattach { every: Duration::from_secs(1), max: Duration::from_secs(10 * 60) };
+
+/// fork: run `run`'s end, as its engine tells it. A wait that breaks is not
+/// that end: its connection was cut, as a restart of a placer in front of
+/// engines (or of an engine whose containers outlive it) cuts it, and the
+/// container may run on. So the engine is asked whether the container
+/// still runs, every `bounds.every`, and the wait is held again if it does,
+/// as celld's own restart takes a running container back (`attach`). The
+/// run ends with the wait's error once the engine says its container is
+/// gone, or once a spell of breaks has lasted `bounds.max`; and as
+/// destroyed once its object destroyed it meanwhile. Before, a cut wait
+/// read as the run's end while its VM ran on, and its object's next start
+/// was refused (409, already running): the computer could not wake.
+async fn held_wait(backend: &dyn Backend, cell: &CellContainer, run: u64, bounds: Reattach) -> Result<RunExit, String> {
+    let (every_ms, max_ms) = (bounds.every.as_millis() as u64, bounds.max.as_millis() as u64);
+    let mut spell: Option<u64> = None;
+    // Bounded per spell of breaks by `bounds.max` (each pass waits
+    // `bounds.every` at least). Spells end only while the engine says the
+    // container runs and a wait then holds: bounded by the run's life.
+    loop {
+        let began = asyncrt::mono_ms();
+        let error = match backend.wait(&cell.name).await {
+            Ok(exit) => return Ok(exit),
+            Err(error) => format!("{error:#}"),
+        };
+        let broke = asyncrt::mono_ms();
+        if broke.saturating_sub(began) >= every_ms {
+            spell = None;
+        }
+        if spell.is_none() {
+            tracing::warn!(
+                event = "container_wait_broke",
+                cell = %cell.scope,
+                run,
+                error = %error,
+                "the container's wait broke; asking its engine whether it still runs"
+            );
+        }
+        let since = *spell.get_or_insert(broke);
+        // Bounded by `bounds.max`, checked before each ask.
+        loop {
+            asyncrt::sleep(bounds.every).await;
+            {
+                let state = cell.state.lock().unwrap();
+                if state.destroyed == Some(run) {
+                    return Ok(RunExit { code: 137, destroyed: true });
+                }
+                if state.run != run {
+                    return Err(error);
+                }
+            }
+            if asyncrt::mono_ms().saturating_sub(since) >= max_ms {
+                return Err(format!("{error} (its waits broke for {} s)", bounds.max.as_secs()));
+            }
+            match backend.running(&cell.name).await {
+                Ok(Some(_)) => {
+                    tracing::info!(
+                        event = "container_wait_resumed",
+                        cell = %cell.scope,
+                        run,
+                        "the container still runs: its wait is held again"
+                    );
+                    break;
+                }
+                Ok(None) => return Err(error),
+                Err(_) => continue,
+            }
+        }
+    }
+}
+
 /// fork: whether this node's containers outlive its process
 /// (`CELLD_KEEP_CONTAINERS=1`; validated at start, `env_vars`). A self-hosted
 /// box keeps them: an agent's computer holds work not yet saved, and a
@@ -1406,10 +1492,7 @@ impl ContainerEngine {
         let cell_ = cell.clone();
         let output = backend.follow_output(&cell.name, &cell.scope, run, adopted);
         asyncrt::spawn(async move {
-            let result = backend
-                .wait(&cell_.name)
-                .await
-                .map_err(|error| format!("{error:#}"));
+            let result = held_wait(&*backend, &cell_, run, REATTACH).await;
             if let Some(end) = output {
                 let latest = cell_.state.lock().unwrap().run == run;
                 end(latest).await;
@@ -1946,6 +2029,70 @@ pub(crate) mod tests {
         }
     }
 
+    /// fork: the engine's side of its containers' waits. `cut` breaks every
+    /// wait held then, as an engine's restart (or a placer's, in front of
+    /// engines) cuts its connection; `end` ends them all with an exit. While
+    /// `down`, the engine answers no `running`; while `failing`, each wait
+    /// fails at once.
+    struct Waits {
+        asked: AtomicU64,
+        cuts: watch::Sender<u64>,
+        exit: watch::Sender<Option<RunExit>>,
+        down: AtomicBool,
+        failing: AtomicBool,
+    }
+
+    impl Default for Waits {
+        fn default() -> Waits {
+            Waits {
+                asked: AtomicU64::new(0),
+                cuts: watch::channel(0).0,
+                exit: watch::channel(None).0,
+                down: AtomicBool::new(false),
+                failing: AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl Waits {
+        async fn wait(&self) -> anyhow::Result<RunExit> {
+            let (mut cuts, mut exit) = (self.cuts.subscribe(), self.exit.subscribe());
+            cuts.borrow_and_update();
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            if self.failing.load(Ordering::SeqCst) {
+                return Err(anyhow!("wait container failed with [500] the container's supervisor is gone"));
+            }
+            loop {
+                if let Some(exit) = *exit.borrow_and_update() {
+                    return Ok(exit);
+                }
+                tokio::select! {
+                    _ = cuts.changed() => return Err(anyhow!("connection closed before message completed")),
+                    _ = exit.changed() => {}
+                }
+            }
+        }
+
+        fn cut(&self) {
+            self.cuts.send_modify(|n| *n += 1);
+        }
+
+        fn end(&self, exit: RunExit) {
+            self.exit.send_replace(Some(exit));
+        }
+
+        /// Until `n` waits have been asked, a few seconds at most.
+        async fn asked(&self, n: u64) {
+            for _ in 0..5000 {
+                if self.asked.load(Ordering::SeqCst) >= n {
+                    return;
+                }
+                asyncrt::sleep(Duration::from_millis(1)).await;
+            }
+            panic!("{n} waits were never asked");
+        }
+    }
+
     /// The fake engine: a start's image preparation (`has_image`) and its
     /// launch (`create_and_start`) can be held; a target can be refused,
     /// at launch and at install alike; an install can be slow; and each
@@ -1976,6 +2123,8 @@ pub(crate) mod tests {
         stopped: Mutex<BTreeSet<String>>,
         /// Whether `reap` was asked.
         reaped: AtomicBool,
+        /// fork: its containers' waits.
+        waits: Waits,
     }
 
     impl Fake {
@@ -2028,6 +2177,9 @@ pub(crate) mod tests {
             Ok(())
         }
         async fn running(&self, name: &str) -> anyhow::Result<Option<Address>> {
+            if self.waits.down.load(Ordering::SeqCst) {
+                return Err(anyhow!("connect to the engine's socket: connection refused"));
+            }
             Ok(self.alive.lock().unwrap().contains(name).then_some(Address::None))
         }
         async fn create_and_start(&self, name: &str, launch: Launch) -> anyhow::Result<Address> {
@@ -2041,7 +2193,7 @@ pub(crate) mod tests {
             Ok(Address::None)
         }
         async fn wait(&self, _: &str) -> anyhow::Result<RunExit> {
-            std::future::pending().await
+            self.waits.wait().await
         }
         async fn signal(&self, _: &str, _: u32) -> anyhow::Result<()> {
             Ok(())
@@ -2301,6 +2453,108 @@ pub(crate) mod tests {
 
     fn exit(code: i64) -> Result<RunExit, String> {
         Ok(RunExit { code, destroyed: false })
+    }
+
+    /// A started run of `fake`'s, its container running and its wait held.
+    async fn a_held_run(fake: &Arc<Fake>) -> (Arc<ContainerEngine>, Arc<CellContainer>, u64) {
+        let engine = an_engine(fake).await;
+        let cell = a_box();
+        let run = cell.begin_run();
+        engine.start(&cell, run, start_img()).await.unwrap();
+        fake.alive.lock().unwrap().insert(cell.name.clone());
+        fake.waits.asked(1).await;
+        (engine, cell, run)
+    }
+
+    /// Until `run` of `cell` has ended, a few seconds at most.
+    async fn ended_within(cell: &CellContainer, run: u64) -> Result<RunExit, String> {
+        for _ in 0..500 {
+            if let Some(outcome) = cell.ended(run) {
+                return outcome;
+            }
+            asyncrt::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("run {run} never ended");
+    }
+
+    // fork (FIN-1242) Goal: a run whose held wait breaks (its engine, or a
+    // placer in front of engines, restarted while the container ran on) is
+    // not ended: its engine is asked until it answers, the wait is held
+    // again, and the run ends only with the exit its engine tells. Before,
+    // the cut read as the run's end, and its object's next start was
+    // refused (409, already running). Valid: cut while the engine doesn't
+    // answer for two asks, then does. Replay: cut again, held again.
+    #[test]
+    fn a_cut_wait_takes_its_running_container_back() {
+        rt().block_on(async {
+            let fake = Arc::new(Fake::default());
+            let (engine, cell, run) = a_held_run(&fake).await;
+            fake.waits.down.store(true, Ordering::SeqCst);
+            fake.waits.cut();
+            asyncrt::sleep(Duration::from_millis(2500)).await;
+            assert_eq!(cell.ended(run), None, "a cut wait is not the run's end");
+            assert!(cell.running(), "it runs on while its engine doesn't answer");
+            fake.waits.down.store(false, Ordering::SeqCst);
+            fake.waits.asked(2).await;
+            fake.waits.cut();
+            fake.waits.asked(3).await;
+            assert_eq!(cell.ended(run), None, "replay: cut again, held again");
+            assert!(cell.running());
+            assert!(fake.started.lock().unwrap().len() == 1, "never started again");
+            fake.waits.end(RunExit { code: 0, destroyed: false });
+            assert_eq!(engine.monitor(&cell, run).await, exit(0), "the exit its engine tells");
+            assert!(!cell.running());
+        });
+    }
+
+    // fork (FIN-1242) Goal: invalid: a cut wait whose container is gone (an
+    // engine that restarted lost it) ends its run with the wait's error,
+    // as before; one its object destroyed meanwhile ends destroyed.
+    #[test]
+    fn a_cut_wait_of_a_container_gone_ends_its_run() {
+        rt().block_on(async {
+            let fake = Arc::new(Fake::default());
+            let (_engine, cell, run) = a_held_run(&fake).await;
+            fake.alive.lock().unwrap().remove(&cell.name);
+            fake.waits.cut();
+            let outcome = ended_within(&cell, run).await;
+            assert!(outcome.as_ref().is_err_and(|e| e.contains("connection closed")), "{outcome:?}");
+            assert_eq!(fake.waits.asked.load(Ordering::SeqCst), 1, "never held again");
+            assert!(!cell.running());
+
+            let fake = Arc::new(Fake::default());
+            let (engine, cell, run) = a_held_run(&fake).await;
+            fake.waits.down.store(true, Ordering::SeqCst);
+            fake.waits.cut();
+            engine.destroy(&cell).await.unwrap();
+            assert_eq!(ended_within(&cell, run).await, Ok(RunExit { code: 137, destroyed: true }));
+        });
+    }
+
+    // fork (FIN-1242) Goal: the take-back is bounded. An engine that never
+    // answers, and one whose every wait fails at once though it says the
+    // container runs, end the run with the wait's error at `max`.
+    #[test]
+    fn a_wait_that_keeps_breaking_ends_its_run_at_its_bound() {
+        rt().block_on(async {
+            let bounds = Reattach { every: Duration::from_millis(10), max: Duration::from_secs(1) };
+            let fake = Arc::new(Fake::default());
+            let cell = a_box();
+            let run = cell.begin_run();
+            fake.alive.lock().unwrap().insert(cell.name.clone());
+            fake.waits.down.store(true, Ordering::SeqCst);
+            fake.waits.failing.store(true, Ordering::SeqCst);
+            let t0 = asyncrt::mono_ms();
+            let outcome = held_wait(&*fake, &cell, run, bounds).await;
+            assert!(outcome.as_ref().is_err_and(|e| e.contains("its waits broke for 1 s")), "{outcome:?}");
+            assert!(asyncrt::mono_ms() - t0 >= 1000);
+            fake.waits.down.store(false, Ordering::SeqCst);
+            let asked = fake.waits.asked.load(Ordering::SeqCst);
+            let outcome = held_wait(&*fake, &cell, run, bounds).await;
+            assert!(outcome.as_ref().is_err_and(|e| e.contains("supervisor is gone")), "{outcome:?}");
+            let held = fake.waits.asked.load(Ordering::SeqCst) - asked;
+            assert!((20..=101).contains(&held), "held again each `every`, to the bound: {held}");
+        });
     }
 
     // Goal (review of the stack, finding 2): a monitor() of a run keeps that
