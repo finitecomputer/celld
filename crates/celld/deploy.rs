@@ -662,15 +662,11 @@ pub async fn build(options: &Options) -> anyhow::Result<Built> {
             runtime: decl.runtime.clone(),
         });
     }
-    // Every image a node may be asked to start, each saved once.
-    let mut images: Vec<String> = Vec::new();
-    for spec in &container_specs {
-        for image in spec.image.iter().chain(spec.images.values()) {
-            if !images.contains(image) {
-                images.push(image.clone());
-            }
-        }
-    }
+    // Every image a node may be asked to start, each saved once, but one
+    // the config names by its content key: that image was built and loaded
+    // into the nodes' engines by another machine (`already_resolved`), so
+    // this deploy, which may have no Docker CLI, has nothing to save.
+    let images = images_to_save(&container_specs, &preloaded_images(&project.containers, &container_specs));
     if !container_specs.is_empty() {
         project.metadata["containers"] = json!(container_specs);
     }
@@ -1050,6 +1046,45 @@ fn docker_pull(image: &str, platform: Option<&str>) -> anyhow::Result<String> {
         run_engine(&inspect, "inspect container image")?
     };
     content_reference(&id)
+}
+
+/// The images a deployment saves to the bucket: each image its classes
+/// may start, once, in config order, less those named by a content key
+/// (`preloaded`), which their builder loaded into the engines.
+fn images_to_save(specs: &[crate::container::ContainerSpec], preloaded: &BTreeSet<String>) -> Vec<String> {
+    let mut images: Vec<String> = Vec::new();
+    for spec in specs {
+        for image in spec.image.iter().chain(spec.images.values()) {
+            if !images.contains(image) && !preloaded.contains(image) {
+                images.push(image.clone());
+            }
+        }
+    }
+    images
+}
+
+/// The images a deployment need not save: each named by its content key
+/// (`already_resolved`) and by no declaration this deploy builds or pulls.
+/// One that another class builds or pulls here is saved, though a class
+/// names it by its key: a node that lacks it loads it from the bucket.
+fn preloaded_images(decls: &[ContainerDecl], specs: &[ContainerSpec]) -> BTreeSet<String> {
+    let (mut by_key, mut made_here) = (BTreeSet::new(), BTreeSet::new());
+    for (decl, spec) in decls.iter().zip(specs) {
+        // Each declared reference beside what it resolved to; a Dockerfile
+        // declares no reference.
+        let default = decl.image.as_deref().zip(spec.image.as_ref());
+        let named = decl
+            .images
+            .iter()
+            .filter_map(|(name, declared)| Some((declared.image.as_deref().unwrap_or_default(), spec.images.get(name)?)));
+        for (declared, resolved) in default.into_iter().chain(named) {
+            match already_resolved(declared) {
+                Some(_) => by_key.insert(resolved.clone()),
+                None => made_here.insert(resolved.clone()),
+            };
+        }
+    }
+    by_key.difference(&made_here).cloned().collect()
 }
 
 /// A reference that is already a content key (`celld-image:<sha256>`), as
@@ -3604,6 +3639,66 @@ mod deploy_contract {
 
 // fork: the bindings of services a node does not run, read as Wrangler
 // declares them.
+#[cfg(test)]
+mod preloaded_image_tests {
+    use super::*;
+
+    fn spec(images: &[(&str, &str)]) -> crate::container::ContainerSpec {
+        serde_json::from_value(json!({
+            "class_name": "Computer",
+            "images": images.iter().map(|(n, i)| (n.to_string(), i.to_string())).collect::<BTreeMap<_, _>>(),
+            "scheduling_policy": "durable_object",
+        }))
+        .expect("a container spec")
+    }
+
+    // A deploy from a machine with no Docker CLI (a home in a sandbox) names
+    // an image by its content key: it saves none, since the image's builder
+    // loaded it into the engines. A built image is still saved, once.
+    #[test]
+    fn a_content_key_is_never_saved() {
+        let key = format!("celld-image:{}", "a".repeat(64));
+        let built = format!("celld-image:{}", "b".repeat(64));
+        let specs = [spec(&[("hermes", &key), ("stub", &built)]), spec(&[("again", &built)])];
+        let preloaded: BTreeSet<String> = [key.clone()].into_iter().collect();
+        assert_eq!(images_to_save(&specs, &preloaded), vec![built.clone()]);
+        assert_eq!(already_resolved(&key), Some(key.clone()));
+        assert_eq!(already_resolved("celld-image:short"), None);
+        assert_eq!(images_to_save(&specs, &BTreeSet::new()), vec![key, built], "without it, every image once, in its class's order");
+    }
+
+    fn decl(images: &[(&str, &str)]) -> ContainerDecl {
+        ContainerDecl {
+            class_name: "Computer".into(),
+            image: None,
+            images: images
+                .iter()
+                .map(|(n, i)| {
+                    let declared = ImageDecl { dockerfile: None, image: Some(i.to_string()), build_context: None, build_vars: BTreeMap::new() };
+                    (n.to_string(), declared)
+                })
+                .collect(),
+            scheduling_policy: Some("durable_object".into()),
+            name: None,
+            instance_type: None,
+            max_instances: None,
+            runtime: None,
+        }
+    }
+
+    // An image one class names by its content key and another pulls or
+    // builds here is still saved: this deploy made it, and a node that lacks
+    // it loads it from the bucket. Named only by its key, it is not saved.
+    #[test]
+    fn an_image_pulled_here_is_saved_though_another_class_names_its_key() {
+        let key = format!("celld-image:{}", "a".repeat(64));
+        let decls = [decl(&[("hermes", &key)]), decl(&[("web", "registry.example/web:1")])];
+        let specs = [spec(&[("hermes", &key)]), spec(&[("web", &key)])];
+        assert_eq!(images_to_save(&specs, &preloaded_images(&decls, &specs)), vec![key.clone()]);
+        assert_eq!(images_to_save(&specs[..1], &preloaded_images(&decls[..1], &specs[..1])), Vec::<String>::new());
+    }
+}
+
 #[cfg(test)]
 mod stand_in_tests {
     use super::*;
