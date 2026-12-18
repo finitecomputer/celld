@@ -361,7 +361,12 @@ fn a_promise_a_critical_section_left_runs_its_io_for_its_origins_object() {
     step(&dev, "object=one&key=origin&step=release", "let go");
 
     let seen = read_until(&dev, "one", "origin", |seen| !seen["outcome"].is_null());
-    assert!(seen["outcome"].is_string(), "the subrequest ran: {seen}\n{}", dev.output());
+    // Its own failure to connect, which names the port, not a refusal.
+    assert!(
+        seen["outcome"].as_str().is_some_and(|outcome| outcome.contains("127.0.0.1:9")),
+        "the subrequest ran: {seen}\n{}",
+        dev.output()
+    );
     let seen = read_until(&dev, "one", "origin", |seen| seen["runs"] == 1);
     assert_eq!(seen["runs"], 1, "and its write after: {seen}");
     assert!(!dev.output().contains(REFUSED), "nothing refused:\n{}", dev.output());
