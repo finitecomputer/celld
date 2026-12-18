@@ -1123,10 +1123,12 @@ fn allocate_io_context_id() -> u64 {
 }
 
 /// One stay of an object in an isolate: from the adoption that takes its cell
-/// in to the release that gives it back (`finish_cell_adoption`), the span of
-/// one instance of its class and of nothing the release frees. A dropped
-/// object that comes back to the same isolate is a residency of its own, so a
-/// promise its earlier instance left behind never acts for the new one.
+/// in to the release that gives it back (`finish_cell_adoption`), which frees
+/// what the isolate held for it. A dropped object that comes back to the same
+/// isolate is a residency of its own, so a promise its earlier stay left
+/// behind never acts for the new one. A reset inside a stay (an `abort()`, a
+/// failed critical section) replaces the object's instance but not its
+/// residency.
 ///
 /// Process-wide and never reused, as `IoContext` ids are, so a number names
 /// one residency wherever a token carrying it travels.
@@ -2943,6 +2945,25 @@ impl ActorRuntimeState {
     fn residency(&self, cell: &str) -> Option<Residency> {
         self.residencies.lock().unwrap().get(cell).copied()
     }
+
+    /// Whether `residency` has not been released. Scans the isolate's
+    /// residents, which bound it; only a retired reaction's lookup asks.
+    fn holds(&self, residency: Residency) -> bool {
+        self.residencies
+            .lock()
+            .unwrap()
+            .values()
+            .any(|held| *held == residency)
+    }
+}
+
+/// The event `id` names while it runs: live, and still taking ops. A closed
+/// mailbox is an event that has retired, even while something still holds
+/// its context.
+fn running_event(runtime_state: &ActorRuntimeState, id: u64) -> Option<Arc<IoContext>> {
+    runtime_state
+        .io_context(id)
+        .filter(|context| context.accepts_handed_ops())
 }
 
 /// The running event that code named `name` acts for.
@@ -2954,21 +2975,20 @@ impl ActorRuntimeState {
 /// running this turn, and that event polls its ops. A reaction whose turn
 /// belongs to another object's event, to a later residency of its own
 /// object, or to no cell event at all acts for nobody, so the isolation
-/// boundary stays at the object.
+/// boundary stays at the object. So does one whose residency the isolate has
+/// released, even in a turn of an event of that residency still running
+/// after it answered: the instance's state went with the release, and the
+/// cell may already be back as another residency.
 fn acting_context(
     runtime_state: &ActorRuntimeState,
     name: ContinuationName,
 ) -> Option<Arc<IoContext>> {
-    if let Some(own) = runtime_state.io_context(name.id) {
-        // A closed mailbox is an event that has retired, even while
-        // something still holds its context.
-        if own.accepts_handed_ops() {
-            return Some(own);
-        }
+    if let Some(own) = running_event(runtime_state, name.id) {
+        return Some(own);
     }
     let residency = name.residency?;
     let running = current_context();
-    if running.residency == Some(residency) {
+    if running.residency == Some(residency) && runtime_state.holds(residency) {
         Some(running)
     } else {
         None
@@ -4520,11 +4540,22 @@ fn current_reaction_io_context(scope: &mut v8::PinScope) -> Option<Arc<IoContext
     acting_context(&actor_runtime_state(scope), name)
 }
 
-/// The event that drives the running code's native operations, resolved as
-/// `current_reaction_io_context` resolves its resource context.
+/// The event that drives the running code's native operations.
+///
+/// A critical section's driver while that driver runs. Once it has retired,
+/// the pair resolves together: the operations go to the event the section's
+/// origin acts for (`acting_context`), as its resources do, and never to a
+/// later event of the driver's object, which can be another object than the
+/// origin's. A plain token is its own driver.
 fn operation_context(scope: &mut v8::PinScope) -> Option<Arc<IoContext>> {
-    let name = operation_continuation_name(scope)?;
-    acting_context(&actor_runtime_state(scope), name)
+    let runtime_state = actor_runtime_state(scope);
+    if let Some(driver) = operation_continuation_name(scope) {
+        if let Some(running) = running_event(&runtime_state, driver.id) {
+            return Some(running);
+        }
+    }
+    let origin = reaction_continuation_name(scope)?;
+    acting_context(&runtime_state, origin)
 }
 
 /// The name of the event the code running at this exact point belongs to,
@@ -4563,8 +4594,8 @@ enum OpOwner {
     Untracked,
     /// The live event the continuation's driver acts for.
     Event(u64),
-    /// A reaction whose event has retired, in a turn of no event of its
-    /// object: no driver may poll its work, so its ops are refused.
+    /// A reaction that acts for no event (`acting_context`): no driver may
+    /// poll its work, so its ops are refused.
     Nobody,
 }
 

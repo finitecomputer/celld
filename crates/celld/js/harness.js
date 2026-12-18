@@ -2925,9 +2925,9 @@ class DurableObjectState {
       // A reaction whose own event has retired can run while a live block
       // makes this actor's depth nonzero. It acts for its object's event
       // running this turn, as that event's own code (`acting_context`), and
-      // rides the hold as that code would. It cannot ride it when either
-      // half of its retained [origin, driver] pair acts for nobody: a turn
-      // of another object, or of a later residency of its own.
+      // rides the hold as that code would. It cannot ride it when it acts
+      // for nobody (a turn of another object, or of a released residency of
+      // its own), nor when its retained [origin, driver] pair does.
       if (__io_context_id() === "" || __io_context_id(true) === "") {
         return Promise.reject(new Error(
           "the cell event ended before it could acquire an input gate",

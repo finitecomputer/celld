@@ -48,6 +48,17 @@ const letGo = (key) => {
 };
 const settled = (done, key) =>
   done ? new Response("let go") : new Response("nothing left under " + key, { status: 404 });
+// A subrequest, to a port nothing listens on: run, it fails to connect;
+// refused, it never starts. Either way the continuation records the outcome.
+const leaveFetch = (key) =>
+  leave(key).then(async () => {
+    try {
+      await fetch("http://127.0.0.1:9/");
+      outcomes.set(key, "fetched");
+    } catch (error) {
+      outcomes.set(key, String(error?.message ?? error));
+    }
+  });
 
 export class Child extends DurableObject {
   async put(value) {
@@ -94,20 +105,26 @@ export class Waiter extends DurableObject {
           }
         });
         return new Response("armed");
-      // A subrequest, to a port nothing listens on: run, it fails to
-      // connect; refused, it never starts.
       case "arm-fetch":
-        leave(key).then(async () => {
-          try {
-            await fetch("http://127.0.0.1:9/");
-            outcomes.set(key, "fetched");
-          } catch (error) {
-            outcomes.set(key, String(error?.message ?? error));
-          }
+        leaveFetch(key);
+        return new Response("armed");
+      // Wait until another object's request lets this go on, so what follows
+      // runs in that object's turn, and start a critical section there: its
+      // continuations name this request as their origin and the other
+      // object's as their driver. Leave a subrequest behind inside it.
+      case "arm-in-block":
+        await new Promise((resolve) => left.set(key + ":go", resolve));
+        await this.ctx.blockConcurrencyWhile(async () => {
+          leaveFetch(key);
         });
         return new Response("armed");
+      // Several keys, comma-separated, in this one request.
       case "release":
-        return settled(letGo(key), key);
+        return settled(key.split(",").map(letGo).every(Boolean), key);
+      // From a timer this request leaves running once it has answered.
+      case "release-later":
+        setTimeout(() => letGo(key), Number(url.searchParams.get("ms")));
+        return new Response("later");
       // Settled in a request of this object's facet: an object of its own.
       case "release-by-facet":
         return settled(await this.child().release(key), key);
@@ -254,18 +271,17 @@ fn its_own_facets_request_cannot_adopt_a_left_promise() {
 
 #[test]
 fn several_left_promises_each_run_once_when_one_request_settles_them_twice() {
-    // Goal: replay. Method: three requests each leave a promise; later
-    // requests settle all three, then settle them all again. Each
-    // continuation runs, and runs once.
+    // Goal: replay. Method: three requests each leave a promise; one later
+    // request settles all three, and another settles them all again. The
+    // three continuations of three retired requests are adopted by one
+    // request, each runs, and each runs once.
     let (_dir, dev) = start();
     let keys = ["first", "second", "third"];
     for key in keys {
         arm(&dev, "one", "arm", key);
     }
     for _ in 0..2 {
-        for key in keys {
-            step(&dev, &format!("object=one&key={key}&step=release"), "let go");
-        }
+        step(&dev, "object=one&key=first,second,third&step=release", "let go");
     }
 
     for key in keys {
@@ -278,6 +294,62 @@ fn several_left_promises_each_run_once_when_one_request_settles_them_twice() {
         let seen = read_until(&dev, "one", key, |_| true);
         assert_eq!(seen["runs"], 1, "{key}: {seen}");
     }
+}
+
+/// Arm `key` in a critical section that object one's request starts in
+/// object two's turn, and let both requests retire.
+fn arm_in_block(dev: &Dev, key: &str) {
+    std::thread::scope(|threads| {
+        let arming =
+            threads.spawn(|| dev.get(&format!("/?object=one&key={key}&step=arm-in-block")).unwrap());
+        // One's request waits for `go` to be left, then for two to settle it.
+        let deadline = Instant::now() + WITHIN;
+        loop {
+            let (status, _) = dev.get(&format!("/?object=two&key={key}:go&step=release")).unwrap();
+            if status == 200 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "one never waited for go:\n{}", dev.output());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(arming.join().unwrap(), (200, "armed".to_string()), "{}", dev.output());
+    });
+    assert_eq!(isolate_of(dev, "one"), isolate_of(dev, "two"), "both objects in one isolate");
+    std::thread::sleep(Duration::from_millis(300));
+}
+
+#[test]
+fn a_promise_a_critical_section_left_cannot_lend_its_io_to_the_object_that_drove_it() {
+    // Goal: a critical section's [origin, driver] pair resolves together.
+    // Object one's request, continued in object two's turn, starts a block
+    // there: its continuations name one as origin and two as driver. Once
+    // both have answered, a later request of two settles a promise the block
+    // left. Two is not the origin's object, so the subrequest is refused.
+    let (_dir, dev) = start();
+    arm_in_block(&dev, "driven");
+    step(&dev, "object=two&key=driven&step=release", "let go");
+
+    let seen = read_until(&dev, "one", "driven", |seen| !seen["outcome"].is_null());
+    assert_eq!(seen["outcome"], REFUSED, "{seen}\n{}", dev.output());
+}
+
+#[test]
+fn a_promise_a_critical_section_left_runs_its_io_for_its_origins_object() {
+    // Goal: the same pair, settled by a later request of its origin's
+    // object, acts for that request whole: its resources and its
+    // subrequest alike, so nothing is let through on one half and refused
+    // on the other. Method: as above, settled by one; the subrequest runs,
+    // and fails to connect.
+    let (_dir, dev) = start();
+    arm_in_block(&dev, "origin");
+    step(&dev, "object=one&key=origin&step=release", "let go");
+
+    let seen = read_until(&dev, "one", "origin", |seen| !seen["outcome"].is_null());
+    assert!(
+        seen["outcome"].is_string() && seen["outcome"] != REFUSED,
+        "the subrequest ran: {seen}\n{}",
+        dev.output()
+    );
 }
 
 /// The node's operator listener, from the line it announces it with.
@@ -319,5 +391,29 @@ fn a_left_promise_acts_for_nothing_once_its_object_was_dropped_and_came_back() {
     step(&dev, "object=one&key=dropped&step=release", "let go");
 
     let seen = read_until(&dev, "one", "dropped", |seen| !seen["outcome"].is_null());
+    assert_eq!(seen["outcome"], REFUSED, "{seen}\n{}", dev.output());
+}
+
+#[test]
+fn a_left_promise_acts_for_nothing_through_an_event_that_outlived_its_residency() {
+    // Goal: restart, the other way round. A request of the object can still
+    // run after it answered, on a timer it left, when the object is dropped
+    // and comes back. The residency both belong to has ended, so the promise
+    // acts for nothing even in that request's turn. Method: arm a
+    // subrequest; a second request answers and leaves a timer that settles
+    // it; evict and wake the object before the timer fires: refused.
+    let (_dir, dev) = start();
+    arm(&dev, "one", "arm-fetch", "outlived");
+    let (scope, _) = dev.json("/?object=one&step=scope");
+    let isolate = scope["isolate"].clone();
+    assert_eq!(isolate_of(&dev, "two"), isolate, "object two holds the isolate");
+    let cell = scope["scope"].as_str().unwrap().to_string();
+
+    step(&dev, "object=one&key=outlived&step=release-later&ms=1500", "later");
+    let evicted = post(&operator(&dev), &format!("/evict/{cell}"));
+    assert!(evicted.contains(" 200 "), "evict {cell}: {evicted}\n{}", dev.output());
+    assert_eq!(isolate_of(&dev, "one"), isolate, "the object came back to its isolate");
+
+    let seen = read_until(&dev, "one", "outlived", |seen| !seen["outcome"].is_null());
     assert_eq!(seen["outcome"], REFUSED, "{seen}\n{}", dev.output());
 }
