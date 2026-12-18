@@ -2922,9 +2922,12 @@ class DurableObjectState {
         "blockConcurrencyWhile() calls are nested too deeply.",
       );
     if (this._blockDepth > 0) {
-      // A stale reaction can run while an unrelated live block makes this
-      // actor's depth nonzero. It cannot ride that hold when either half of
-      // its retained [origin, driver] pair has already retired.
+      // A reaction whose own event has retired can run while a live block
+      // makes this actor's depth nonzero. It acts for its object's event
+      // running this turn, as that event's own code (`acting_context`), and
+      // rides the hold as that code would. It cannot ride it when either
+      // half of its retained [origin, driver] pair acts for nobody: a turn
+      // of another object, or of a later residency of its own.
       if (__io_context_id() === "" || __io_context_id(true) === "") {
         return Promise.reject(new Error(
           "the cell event ended before it could acquire an input gate",
