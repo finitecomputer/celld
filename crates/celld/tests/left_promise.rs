@@ -4,9 +4,10 @@
 //! The continuation runs under the earlier, retired request's name (V8 gives a
 //! reaction the context it captured), so celld must look past that name to
 //! the object and residency it carries. Nothing else may adopt it: another
-//! object's request, its own facet's, and the same object back after a drop
-//! each refuse its I/O, and the refusal reaches the code as a rejection, never
-//! a promise left pending.
+//! object's request, its own facet's, and the same object after its stay in
+//! the isolate ended each refuse its I/O. A refused op never starts, the node
+//! logs the refusal, and the continuation goes no further, as it would on a
+//! request that has ended.
 //!
 //! A self-hosted SimpleX door restarts its runner this way: the container's
 //! exit settles `monitor()` in the exit wake's event, and the restart that
@@ -49,8 +50,10 @@ const letGo = (key) => {
 const settled = (done, key) =>
   done ? new Response("let go") : new Response("nothing left under " + key, { status: 404 });
 // A subrequest, to a port nothing listens on: run, it fails to connect;
-// refused, it never starts. Either way the continuation records the outcome.
-const leaveFetch = (key) =>
+// refused, it never starts. Once it settles the continuation records the
+// outcome and writes the object's storage, through the handle of the stay
+// that left it.
+const leaveFetch = (key, storage) =>
   leave(key).then(async () => {
     try {
       await fetch("http://127.0.0.1:9/");
@@ -58,6 +61,7 @@ const leaveFetch = (key) =>
     } catch (error) {
       outcomes.set(key, String(error?.message ?? error));
     }
+    await storage.put(key, 1);
   });
 
 export class Child extends DurableObject {
@@ -106,7 +110,7 @@ export class Waiter extends DurableObject {
         });
         return new Response("armed");
       case "arm-fetch":
-        leaveFetch(key);
+        leaveFetch(key, this.ctx.storage);
         return new Response("armed");
       // Wait until another object's request lets this go on, so what follows
       // runs in that object's turn, and start a critical section there: its
@@ -115,7 +119,7 @@ export class Waiter extends DurableObject {
       case "arm-in-block":
         await new Promise((resolve) => left.set(key + ":go", resolve));
         await this.ctx.blockConcurrencyWhile(async () => {
-          leaveFetch(key);
+          leaveFetch(key, this.ctx.storage);
         });
         return new Response("armed");
       // Several keys, comma-separated, in this one request.
@@ -152,9 +156,8 @@ export default {
 };
 "#;
 
-/// The refusal a continuation that acts for nobody meets.
-const REFUSED: &str =
-    "the event this code belongs to has ended, and no event of its object is running to take its I/O";
+/// What the node logs when it refuses a continuation's I/O.
+const REFUSED: &str = "retired_continuation_refused";
 
 /// How long a settled continuation gets to finish its few awaits.
 const WITHIN: Duration = Duration::from_secs(10);
@@ -203,6 +206,21 @@ fn arm(dev: &Dev, object: &str, step_name: &str, key: &str) {
     std::thread::sleep(Duration::from_millis(300));
 }
 
+/// The node refused a continuation's I/O, and the continuation, which
+/// records `key`'s outcome once its subrequest settles, went no further.
+fn refused(dev: &Dev, object: &str, key: &str) {
+    let deadline = Instant::now() + WITHIN;
+    while !dev.output().contains(REFUSED) {
+        assert!(Instant::now() < deadline, "no refusal logged:\n{}", dev.output());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Long enough for a subrequest that was let through to fail to connect.
+    std::thread::sleep(Duration::from_millis(500));
+    let seen = read_until(dev, object, key, |_| true);
+    assert!(seen["outcome"].is_null(), "the refused continuation went on: {seen}\n{}", dev.output());
+    assert_eq!(seen["runs"], 0, "it wrote nothing: {seen}");
+}
+
 fn isolate_of(dev: &Dev, object: &str) -> serde_json::Value {
     dev.json(&format!("/?object={object}&step=scope")).0["isolate"].clone()
 }
@@ -241,14 +259,13 @@ fn a_left_promise_reaches_its_own_objects_facet() {
 fn another_objects_request_cannot_adopt_a_left_promise() {
     // Goal: the boundary stays at the object. Method: object one leaves a
     // subrequest behind, object two's request settles it in one isolate; the
-    // subrequest is refused, with a rejection the code sees, not a hang.
+    // subrequest is refused, and the refusal logged.
     let (_dir, dev) = start();
     arm(&dev, "one", "arm-fetch", "cross");
     assert_eq!(isolate_of(&dev, "one"), isolate_of(&dev, "two"), "both objects in one isolate");
     step(&dev, "object=two&key=cross&step=release", "let go");
 
-    let seen = read_until(&dev, "one", "cross", |seen| !seen["outcome"].is_null());
-    assert_eq!(seen["outcome"], REFUSED, "{seen}\n{}", dev.output());
+    refused(&dev, "one", "cross");
 }
 
 #[test]
@@ -265,8 +282,7 @@ fn its_own_facets_request_cannot_adopt_a_left_promise() {
     assert_eq!(isolates["isolate"], isolates["facet"], "the object and its facet in one isolate");
     step(&dev, "object=one&key=facet-turn&step=release-by-facet", "let go");
 
-    let seen = read_until(&dev, "one", "facet-turn", |seen| !seen["outcome"].is_null());
-    assert_eq!(seen["outcome"], REFUSED, "{seen}\n{}", dev.output());
+    refused(&dev, "one", "facet-turn");
 }
 
 #[test]
@@ -329,8 +345,7 @@ fn a_promise_a_critical_section_left_cannot_lend_its_io_to_the_object_that_drove
     arm_in_block(&dev, "driven");
     step(&dev, "object=two&key=driven&step=release", "let go");
 
-    let seen = read_until(&dev, "one", "driven", |seen| !seen["outcome"].is_null());
-    assert_eq!(seen["outcome"], REFUSED, "{seen}\n{}", dev.output());
+    refused(&dev, "one", "driven");
 }
 
 #[test]
@@ -345,11 +360,10 @@ fn a_promise_a_critical_section_left_runs_its_io_for_its_origins_object() {
     step(&dev, "object=one&key=origin&step=release", "let go");
 
     let seen = read_until(&dev, "one", "origin", |seen| !seen["outcome"].is_null());
-    assert!(
-        seen["outcome"].is_string() && seen["outcome"] != REFUSED,
-        "the subrequest ran: {seen}\n{}",
-        dev.output()
-    );
+    assert!(seen["outcome"].is_string(), "the subrequest ran: {seen}\n{}", dev.output());
+    let seen = read_until(&dev, "one", "origin", |seen| seen["runs"] == 1);
+    assert_eq!(seen["runs"], 1, "and its write after: {seen}");
+    assert!(!dev.output().contains(REFUSED), "nothing refused:\n{}", dev.output());
 }
 
 /// The node's operator listener, from the line it announces it with.
@@ -390,8 +404,7 @@ fn a_left_promise_acts_for_nothing_once_its_object_was_dropped_and_came_back() {
     assert_eq!(isolate_of(&dev, "one"), isolate, "the object came back to its isolate");
     step(&dev, "object=one&key=dropped&step=release", "let go");
 
-    let seen = read_until(&dev, "one", "dropped", |seen| !seen["outcome"].is_null());
-    assert_eq!(seen["outcome"], REFUSED, "{seen}\n{}", dev.output());
+    refused(&dev, "one", "dropped");
 }
 
 #[test]
@@ -401,7 +414,9 @@ fn a_left_promise_acts_for_nothing_through_an_event_that_outlived_its_residency(
     // and comes back. The residency both belong to has ended, so the promise
     // acts for nothing even in that request's turn. Method: arm a
     // subrequest; a second request answers and leaves a timer that settles
-    // it; evict and wake the object before the timer fires: refused.
+    // it; evict and wake the object before the timer fires: refused. A
+    // refused continuation's next lines could write the new stay's storage,
+    // so it goes no further.
     let (_dir, dev) = start();
     arm(&dev, "one", "arm-fetch", "outlived");
     let (scope, _) = dev.json("/?object=one&step=scope");
@@ -414,6 +429,5 @@ fn a_left_promise_acts_for_nothing_through_an_event_that_outlived_its_residency(
     assert!(evicted.contains(" 200 "), "evict {cell}: {evicted}\n{}", dev.output());
     assert_eq!(isolate_of(&dev, "one"), isolate, "the object came back to its isolate");
 
-    let seen = read_until(&dev, "one", "outlived", |seen| !seen["outcome"].is_null());
-    assert_eq!(seen["outcome"], REFUSED, "{seen}\n{}", dev.output());
+    refused(&dev, "one", "outlived");
 }

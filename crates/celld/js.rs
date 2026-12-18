@@ -1132,8 +1132,18 @@ fn allocate_io_context_id() -> u64 {
 ///
 /// Process-wide and never reused, as `IoContext` ids are, so a number names
 /// one residency wherever a token carrying it travels.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Residency(std::num::NonZeroU64);
+
+/// The residencies an isolate holds: each resident cell's or facet's, by
+/// scope, and the same set by number, so asking whether one is still held
+/// costs one lookup. Adoption inserts, release removes, so both are bounded
+/// by the isolate's residents.
+#[derive(Default)]
+struct Residencies {
+    by_cell: HashMap<String, Residency>,
+    held: HashSet<Residency>,
+}
 
 static NEXT_RESIDENCY: AtomicU64 = AtomicU64::new(0);
 
@@ -2832,10 +2842,7 @@ struct ActorRuntimeState {
     termination: std::sync::Mutex<Option<ExecutionTermination>>,
     pending_puts: std::sync::Mutex<PendingPuts>,
     io_contexts: std::sync::Mutex<HashMap<u64, Weak<IoContext>>>,
-    /// The residency of each cell or facet this isolate holds, by scope.
-    /// Adoption inserts an entry and release removes it, so it is bounded by
-    /// the isolate's residents.
-    residencies: Mutex<HashMap<String, Residency>>,
+    residencies: Mutex<Residencies>,
     /// WebSocket captures that received a frame in the current isolate turn.
     /// Weak references record every continuation context without extending
     /// an event's lifetime merely to flush its output.
@@ -2932,28 +2939,29 @@ impl ActorRuntimeState {
     /// isolate held for the cell, so any residency it had has ended.
     fn begin_residency(&self, cell: &str) {
         let residency = Residency::next();
-        self.residencies
-            .lock()
-            .unwrap()
-            .insert(cell.to_string(), residency);
+        let mut residencies = self.residencies.lock().unwrap();
+        if let Some(ended) = residencies.by_cell.insert(cell.to_string(), residency) {
+            residencies.held.remove(&ended);
+        }
+        residencies.held.insert(residency);
+        assert_eq!(residencies.by_cell.len(), residencies.held.len());
     }
 
     fn end_residency(&self, cell: &str) {
-        self.residencies.lock().unwrap().remove(cell);
+        let mut residencies = self.residencies.lock().unwrap();
+        if let Some(ended) = residencies.by_cell.remove(cell) {
+            residencies.held.remove(&ended);
+        }
+        assert_eq!(residencies.by_cell.len(), residencies.held.len());
     }
 
     fn residency(&self, cell: &str) -> Option<Residency> {
-        self.residencies.lock().unwrap().get(cell).copied()
+        self.residencies.lock().unwrap().by_cell.get(cell).copied()
     }
 
-    /// Whether `residency` has not been released. Scans the isolate's
-    /// residents, which bound it; only a retired reaction's lookup asks.
+    /// Whether `residency` has not been released.
     fn holds(&self, residency: Residency) -> bool {
-        self.residencies
-            .lock()
-            .unwrap()
-            .values()
-            .any(|held| *held == residency)
+        self.residencies.lock().unwrap().held.contains(&residency)
     }
 }
 
@@ -4595,7 +4603,7 @@ enum OpOwner {
     /// The live event the continuation's driver acts for.
     Event(u64),
     /// A reaction that acts for no event (`acting_context`): no driver may
-    /// poll its work, so its ops are refused.
+    /// poll its work, so its ops are refused (`refuse_ops`).
     Nobody,
 }
 
@@ -4609,9 +4617,31 @@ fn operation_owner(scope: &mut v8::PinScope) -> OpOwner {
     }
 }
 
-/// Why an op a reaction enqueued was refused (`OpOwner::Nobody`).
-const RETIRED_CONTINUATION: &str =
-    "the event this code belongs to has ended, and no event of its object is running to take its I/O";
+/// Withdraw the ops that `op` enqueued for a reaction that acts for nobody.
+///
+/// They never run, and their resolvers go with them, as `InFlight::abandon`
+/// drops an ended event's own: the reaction waits for good, as it would on
+/// an event that has ended. It is not answered with a rejection, which would
+/// run its next lines in a turn of no event of its object, where its
+/// storage would still take writes. Logged, so the refusal is seen.
+fn refuse_ops(scope: &mut v8::PinScope, op: &'static str, from: usize) {
+    let withdrawn = asyncrt::withdraw_spawns(from);
+    if withdrawn.is_empty() {
+        return;
+    }
+    let runtime_state = actor_runtime_state(scope);
+    let mut promises = runtime_state.promises.lock().unwrap();
+    for id in &withdrawn {
+        promises.remove(id);
+    }
+    drop(promises);
+    tracing::warn!(
+        event = "retired_continuation_refused",
+        op,
+        ops = withdrawn.len(),
+        "a promise reaction whose event has ended ran in a turn of no event of its object; its I/O was refused"
+    );
+}
 
 /// Enter a critical section with its gate owner and operation driver bound
 /// together. Only the callback's continuations inherit the pair; restoring
@@ -7107,9 +7137,7 @@ macro_rules! ops {
                         match operation_owner(scope) {
                             OpOwner::Untracked => {}
                             OpOwner::Event(owner) => asyncrt::attribute_spawns(before, owner),
-                            OpOwner::Nobody => {
-                                asyncrt::refuse_spawns(before, RETIRED_CONTINUATION)
-                            }
+                            OpOwner::Nobody => refuse_ops(scope, $name, before),
                         }
                     }
                 }

@@ -533,26 +533,30 @@ pub fn attribute_spawns(from: usize, owner: u64) {
     });
 }
 
-/// Refuse every operation added since `from` that no inner wrapper named:
-/// each answers `error` at once instead of running, and the running turn
-/// delivers the answer.
+/// Take back, unpolled, every operation added since `from` that no inner
+/// wrapper named, and return their ids.
 ///
 /// For a reaction that acts for no event (`js::acting_context`): no driver
-/// may poll its work, and a resolver dropped without an answer would leave
-/// its promise pending for good, with nothing to say why. The answer is
-/// referenced, whatever the op's own lifetime, so the turn that takes it
-/// cannot end before delivering it; it is ready, so it holds that turn up
-/// for no time.
-pub fn refuse_spawns(from: usize, error: &'static str) {
+/// may poll its work. Dropping a future that has never been polled cancels
+/// the operation before it starts. The ops an inner wrapper named stay, in
+/// their order, for the events it named.
+pub fn withdraw_spawns(from: usize) -> Vec<u64> {
     SPAWNS.with(|spawns| {
-        for spawn in spawns.borrow_mut().iter_mut().skip(from) {
+        let mut spawns = spawns.borrow_mut();
+        // `from` is a count the same op call read before it ran, and nothing
+        // drains the queue inside one op call.
+        assert!(from <= spawns.len(), "spawns drained during an op call");
+        let added = spawns.split_off(from);
+        let mut withdrawn = Vec::new();
+        for spawn in added {
             if spawn.owner.is_some() {
-                continue;
+                spawns.push(spawn);
+            } else {
+                withdrawn.push(spawn.id);
             }
-            spawn.future = Box::pin(std::future::ready(Err(error.to_string())));
-            spawn.lifetime = OpLifetime::Handler;
         }
-    });
+        withdrawn
+    })
 }
 
 /// Register an asynchronous operation. The request driver polls the operation.
