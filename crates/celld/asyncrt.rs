@@ -533,6 +533,28 @@ pub fn attribute_spawns(from: usize, owner: u64) {
     });
 }
 
+/// Refuse every operation added since `from` that no inner wrapper named:
+/// each answers `error` at once instead of running, and the running turn
+/// delivers the answer.
+///
+/// For a reaction that acts for no event (`js::acting_context`): no driver
+/// may poll its work, and a resolver dropped without an answer would leave
+/// its promise pending for good, with nothing to say why. The answer is
+/// referenced, whatever the op's own lifetime, so the turn that takes it
+/// cannot end before delivering it; it is ready, so it holds that turn up
+/// for no time.
+pub fn refuse_spawns(from: usize, error: &'static str) {
+    SPAWNS.with(|spawns| {
+        for spawn in spawns.borrow_mut().iter_mut().skip(from) {
+            if spawn.owner.is_some() {
+                continue;
+            }
+            spawn.future = Box::pin(std::future::ready(Err(error.to_string())));
+            spawn.lifetime = OpLifetime::Handler;
+        }
+    });
+}
+
 /// Register an asynchronous operation. The request driver polls the operation.
 pub fn enqueue<T: Into<OpOut>>(
     future: impl Future<Output = Result<T, String>> + Send + 'static,

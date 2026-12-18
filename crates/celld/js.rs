@@ -880,7 +880,8 @@ fn socket_failure(what: &str, error: &anyhow::Error) -> String {
 
 /// The cell event the executing JavaScript belongs to.
 ///
-/// The continuation's own context first, from CPED: V8 runs a promise
+/// The context the continuation acts for first, from CPED
+/// (`acting_context`): V8 runs a promise
 /// reaction of cell A inside another event's microtask checkpoint, and the
 /// thread-local turn owner then names that other event. An effect raised by
 /// A's reaction would otherwise be gated against the wrong cell's position, or
@@ -1119,6 +1120,81 @@ fn allocate_io_context_id() -> u64 {
         })
         .unwrap_or_else(|_| panic!("the process exhausted its IoContext ids"))
         + 1
+}
+
+/// One stay of an object in an isolate: from the adoption that takes its cell
+/// in to the release that gives it back (`finish_cell_adoption`), the span of
+/// one instance of its class and of nothing the release frees. A dropped
+/// object that comes back to the same isolate is a residency of its own, so a
+/// promise its earlier instance left behind never acts for the new one.
+///
+/// Process-wide and never reused, as `IoContext` ids are, so a number names
+/// one residency wherever a token carrying it travels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Residency(std::num::NonZeroU64);
+
+static NEXT_RESIDENCY: AtomicU64 = AtomicU64::new(0);
+
+impl Residency {
+    fn next() -> Self {
+        let number = NEXT_RESIDENCY
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current.checked_add(1)
+            })
+            .unwrap_or_else(|_| panic!("the process exhausted its residency numbers"))
+            + 1;
+        Self(std::num::NonZeroU64::new(number).expect("residency numbers start at one"))
+    }
+}
+
+/// What a cell event's continuations carry in CPED to name it: its
+/// `IoContext` id, and the residency of the object it ran for. The residency
+/// rides in the token so that a reaction running after its event retired can
+/// still say whose it is (`acting_context`), without the isolate keeping a
+/// record for every retired event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ContinuationName {
+    id: u64,
+    residency: Option<Residency>,
+}
+
+impl ContinuationName {
+    /// A BigInt of one word for an event of no residency, and of two, the id
+    /// first, for an event of a resident object.
+    fn token<'s>(self, scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Value> {
+        let token = match self.residency {
+            Some(residency) => {
+                v8::BigInt::new_from_words(scope, false, &[self.id, residency.0.get()])
+                    .expect("a two-word BigInt is always representable")
+            }
+            None => v8::BigInt::new_from_u64(scope, self.id),
+        };
+        token.into()
+    }
+
+    /// Read a token `token` wrote. Anything else names no event: a negative
+    /// or longer BigInt, or a second word of zero, is never one of ours.
+    fn read(token: v8::Local<v8::BigInt>) -> Option<Self> {
+        let mut words = [0u64; 2];
+        if token.word_count() > words.len() {
+            return None;
+        }
+        let (negative, words) = token.to_words_array(&mut words);
+        if negative {
+            return None;
+        }
+        match *words {
+            [id] => Some(Self {
+                id,
+                residency: None,
+            }),
+            [id, residency] => Some(Self {
+                id,
+                residency: Some(Residency(std::num::NonZeroU64::new(residency)?)),
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// One cell's input gate, with the event that holds it and the events queued
@@ -2385,9 +2461,10 @@ fn granted_service(
 /// may act for when it touches a cell's own resources (its container, its
 /// facets), whatever scope JavaScript passed.
 fn running_cell_is(scope: &mut v8::PinScope, cell: &str) -> bool {
-    // A promise reaction whose own event has retired has no cell to act for:
-    // `event_context` would lend it the event driving this turn, which can be
-    // another cell's, so it is refused (`reaction_or_current_context`).
+    // The event the code acts for, not `event_context`'s turn owner: a
+    // promise reaction whose own event has retired acts for its object's
+    // event running this turn, and for no cell at all during another
+    // object's turn, so there it is refused (`acting_context`).
     reaction_or_current_context(scope)
         .is_some_and(|context| current_cell_event(&context).is_some_and(|frame| frame.storage == cell))
 }
@@ -2753,6 +2830,10 @@ struct ActorRuntimeState {
     termination: std::sync::Mutex<Option<ExecutionTermination>>,
     pending_puts: std::sync::Mutex<PendingPuts>,
     io_contexts: std::sync::Mutex<HashMap<u64, Weak<IoContext>>>,
+    /// The residency of each cell or facet this isolate holds, by scope.
+    /// Adoption inserts an entry and release removes it, so it is bounded by
+    /// the isolate's residents.
+    residencies: Mutex<HashMap<String, Residency>>,
     /// WebSocket captures that received a frame in the current isolate turn.
     /// Weak references record every continuation context without extending
     /// an event's lifetime merely to flush its output.
@@ -2843,6 +2924,54 @@ impl ActorRuntimeState {
             contexts.remove(&id);
         }
         context
+    }
+
+    /// Begin `cell`'s residency here. A take-in first releases whatever the
+    /// isolate held for the cell, so any residency it had has ended.
+    fn begin_residency(&self, cell: &str) {
+        let residency = Residency::next();
+        self.residencies
+            .lock()
+            .unwrap()
+            .insert(cell.to_string(), residency);
+    }
+
+    fn end_residency(&self, cell: &str) {
+        self.residencies.lock().unwrap().remove(cell);
+    }
+
+    fn residency(&self, cell: &str) -> Option<Residency> {
+        self.residencies.lock().unwrap().get(cell).copied()
+    }
+}
+
+/// The running event that code named `name` acts for.
+///
+/// Its own event while that event runs. A Durable Object's requests share
+/// its I/O, as workerd's actor shares one I/O context among its requests:
+/// once the event has retired, a reaction it left behind (a promise a later
+/// event of the object settles) acts for the event of the same residency
+/// running this turn, and that event polls its ops. A reaction whose turn
+/// belongs to another object's event, to a later residency of its own
+/// object, or to no cell event at all acts for nobody, so the isolation
+/// boundary stays at the object.
+fn acting_context(
+    runtime_state: &ActorRuntimeState,
+    name: ContinuationName,
+) -> Option<Arc<IoContext>> {
+    if let Some(own) = runtime_state.io_context(name.id) {
+        // A closed mailbox is an event that has retired, even while
+        // something still holds its context.
+        if own.accepts_handed_ops() {
+            return Some(own);
+        }
+    }
+    let residency = name.residency?;
+    let running = current_context();
+    if running.residency == Some(residency) {
+        Some(running)
+    } else {
+        None
     }
 }
 
@@ -4188,12 +4317,14 @@ impl InFlight {
         &self.context
     }
 
-    /// Give an op to the event whose continuation enqueued it.
+    /// Give an op to the event its continuation acts for.
     ///
     /// The owner's driver polls it, so the owner's retirement decides when it
-    /// is cancelled and this event's retirement cannot take it away. An owner
-    /// that is already gone can never run the continuation again, so its
-    /// resolver goes with the op, exactly as `abandon` drops this event's own.
+    /// is cancelled and this event's retirement cannot take it away. The op
+    /// layer named an owner that was live and taking ops when the op was
+    /// enqueued (`acting_context`); one that has since closed its mailbox,
+    /// later in this turn, will never poll it, so its resolver goes with the
+    /// op, exactly as `abandon` drops this event's own.
     fn hand_op(
         &mut self,
         owner: u64,
@@ -4367,11 +4498,11 @@ fn install_io_context<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     context: &IoContext,
 ) -> Option<v8::Local<'s, v8::Value>> {
-    let (id, _) = context.continuation.as_ref()?;
+    let name = context.continuation_name()?;
     let previous = scope.get_continuation_preserved_embedder_data();
     let frame = cped_frame(scope);
     let trace = cped_trace(scope);
-    let token: v8::Local<v8::Value> = v8::BigInt::new_from_u64(scope, *id).into();
+    let token = name.token(scope);
     set_cped(scope, frame, trace, token);
     Some(previous)
 }
@@ -4382,18 +4513,28 @@ fn restore_io_context(scope: &mut v8::PinScope, previous: Option<v8::Local<v8::V
     }
 }
 
+/// The live event the running code acts for (`acting_context`), or `None`
+/// for code of no cell event and for a reaction that acts for nobody.
 fn current_reaction_io_context(scope: &mut v8::PinScope) -> Option<Arc<IoContext>> {
-    let id = reaction_continuation_id(scope)?;
-    actor_runtime_state(scope).io_context(id)
+    let name = reaction_continuation_name(scope)?;
+    acting_context(&actor_runtime_state(scope), name)
 }
 
-/// The `IoContext` id of the code running at this exact point, read from CPED.
+/// The event that drives the running code's native operations, resolved as
+/// `current_reaction_io_context` resolves its resource context.
+fn operation_context(scope: &mut v8::PinScope) -> Option<Arc<IoContext>> {
+    let name = operation_continuation_name(scope)?;
+    acting_context(&actor_runtime_state(scope), name)
+}
+
+/// The name of the event the code running at this exact point belongs to,
+/// read from CPED.
 ///
-/// It is the running turn's id, or the id of a continuation V8 restored — the
-/// resource identity of the code, even when a critical section has a separate
-/// driver for its native operations.
-fn reaction_continuation_id(scope: &mut v8::PinScope) -> Option<u64> {
-    continuation_context_id(scope, 0)
+/// The running turn's, or that of a continuation V8 restored: the resource
+/// identity of the code, even when a critical section has a separate driver
+/// for its native operations.
+fn reaction_continuation_name(scope: &mut v8::PinScope) -> Option<ContinuationName> {
+    continuation_name(scope, 0)
 }
 
 /// A plain token names both the resource context and the operation driver.
@@ -4402,21 +4543,44 @@ fn reaction_continuation_id(scope: &mut v8::PinScope) -> Option<u64> {
 /// must still resolve to the origin. Keeping both in the same CPED rider
 /// preserves this relationship across foreign microtask checkpoints and ALS
 /// frame changes without charging ordinary continuations for another rider.
-fn continuation_context_id(scope: &mut v8::PinScope, index: u32) -> Option<u64> {
+fn continuation_name(scope: &mut v8::PinScope, index: u32) -> Option<ContinuationName> {
     let token = cped_io_context(scope);
     let token = if let Ok(pair) = v8::Local::<v8::Array>::try_from(token) {
         pair.get_index(scope, index)?
     } else {
         token
     };
-    let token = v8::Local::<v8::BigInt>::try_from(token).ok()?;
-    let (id, lossless) = token.u64_value();
-    lossless.then_some(id)
+    ContinuationName::read(v8::Local::<v8::BigInt>::try_from(token).ok()?)
 }
 
-fn operation_continuation_id(scope: &mut v8::PinScope) -> Option<u64> {
-    continuation_context_id(scope, 1)
+fn operation_continuation_name(scope: &mut v8::PinScope) -> Option<ContinuationName> {
+    continuation_name(scope, 1)
 }
+
+/// Who polls the ops one op call enqueued.
+enum OpOwner {
+    /// Code of no cell event: the running turn owns its ops, as it always has.
+    Untracked,
+    /// The live event the continuation's driver acts for.
+    Event(u64),
+    /// A reaction whose event has retired, in a turn of no event of its
+    /// object: no driver may poll its work, so its ops are refused.
+    Nobody,
+}
+
+fn operation_owner(scope: &mut v8::PinScope) -> OpOwner {
+    if operation_continuation_name(scope).is_none() {
+        return OpOwner::Untracked;
+    }
+    match operation_context(scope).and_then(|context| context.continuation_id()) {
+        Some(owner) => OpOwner::Event(owner),
+        None => OpOwner::Nobody,
+    }
+}
+
+/// Why an op a reaction enqueued was refused (`OpOwner::Nobody`).
+const RETIRED_CONTINUATION: &str =
+    "the event this code belongs to has ended, and no event of its object is running to take its I/O";
 
 /// Enter a critical section with its gate owner and operation driver bound
 /// together. Only the callback's continuations inherit the pair; restoring
@@ -4434,11 +4598,11 @@ fn op_with_input_gate_context(
     // A nested block inherits its driver's identity, even if a third event
     // runs the checkpoint. A new block uses the entry driving this turn.
     if !token.is_array() {
-        if let Some(origin) = reaction_continuation_id(scope) {
-            let driver = current_context().continuation_id().unwrap_or(origin);
-            let origin = v8::BigInt::new_from_u64(scope, origin);
-            let driver = v8::BigInt::new_from_u64(scope, driver);
-            let pair = v8::Array::new_with_elements(scope, &[origin.into(), driver.into()]);
+        if let Some(origin) = reaction_continuation_name(scope) {
+            let driver = current_context().continuation_name().unwrap_or(origin);
+            let origin = origin.token(scope);
+            let driver = driver.token(scope);
+            let pair = v8::Array::new_with_elements(scope, &[origin, driver]);
             let frame = cped_frame(scope);
             let trace = cped_trace(scope);
             set_cped(scope, frame, trace, pair.into());
@@ -4452,13 +4616,14 @@ fn op_with_input_gate_context(
     }
 }
 
-/// Resolve the exact tracked reaction, or use the active context when this
-/// isolate does not track reactions at all.
+/// Resolve the event a tracked reaction acts for, or use the active context
+/// when this isolate does not track reactions at all.
 ///
-/// Cell events always install a token. A token that no longer resolves names
-/// a retired event and must not borrow another event's ambient context.
-/// Stateless requests install no token, so their current turn remains the
-/// only context that can own a synchronous operation such as `process.exit`.
+/// Cell events always install a token. A token whose event has retired
+/// resolves to its object's event running this turn, and to nothing in any
+/// other object's turn (`acting_context`). Stateless requests install no
+/// token, so their current turn remains the only context that can own a
+/// synchronous operation such as `process.exit`.
 fn current_reaction_or_untracked_io_context(scope: &mut v8::PinScope) -> Option<Arc<IoContext>> {
     if cped_io_context(scope).is_undefined() {
         return Some(current_context());
@@ -4822,10 +4987,13 @@ pub type Op = (u64, asyncrt::OpFuture);
 /// exactly like this event's own. Adopting it made the wrong driver poll it,
 /// and retiring then cancelled it together with the resolver, so the event
 /// really waiting never settled and every later event queued behind it. The op
-/// layer names the enqueueing continuation,
-/// so an op with a foreign name goes to that event's driver instead. Critical
-/// sections carry an explicit driver alongside their resource context; the
-/// op wrapper uses that driver so gate retirement and op cancellation agree.
+/// layer names the event the enqueueing continuation acts for, so an op with
+/// a foreign name goes to that event's driver instead. A continuation whose
+/// own event has retired acts for this event when it is of the same object
+/// and residency, so its op stays here; in another object's turn its op was
+/// refused when it was enqueued (`OpOwner::Nobody`). Critical sections carry
+/// an explicit driver alongside their resource context; the op wrapper uses
+/// that driver so gate retirement and op cancellation agree.
 fn adopt(entry: &mut InFlight) -> Vec<Op> {
     let spawns = asyncrt::drain_spawns();
     let mine = entry.context.continuation_id();
@@ -5495,7 +5663,7 @@ fn start_cell_event<'s>(
     call: impl FnOnce(&mut v8::PinScope<'s, '_>) -> Result<v8::Local<'s, v8::Value>>,
 ) -> Begun {
     let runtime_state = actor_runtime_state(tc);
-    let context = IoContext::tracked(&runtime_state);
+    let context = IoContext::tracked(&runtime_state, runtime_state.residency(scope));
     if let Some(stream_id) = body_stream_id {
         context.own_body_stream(stream_id);
     }
@@ -6905,8 +7073,12 @@ macro_rules! ops {
                     let before = asyncrt::spawn_count();
                     $op(scope, args, rv);
                     if asyncrt::spawn_count() != before {
-                        if let Some(owner) = operation_continuation_id(scope) {
-                            asyncrt::attribute_spawns(before, owner);
+                        match operation_owner(scope) {
+                            OpOwner::Untracked => {}
+                            OpOwner::Event(owner) => asyncrt::attribute_spawns(before, owner),
+                            OpOwner::Nobody => {
+                                asyncrt::refuse_spawns(before, RETIRED_CONTINUATION)
+                            }
                         }
                     }
                 }
@@ -10260,11 +10432,9 @@ fn op_io_context_id(
 ) {
     let driver = args.get(0).boolean_value(scope);
     let id = if driver {
-        operation_continuation_id(scope).filter(|id| {
-            actor_runtime_state(scope)
-                .io_context(*id)
-                .is_some_and(|context| context.accepts_handed_ops())
-        })
+        operation_context(scope)
+            .filter(|context| context.accepts_handed_ops())
+            .and_then(|context| context.continuation_id())
     } else {
         current_reaction_io_context(scope).and_then(|context| context.continuation_id())
     };
@@ -10303,13 +10473,12 @@ fn op_gate_acquire(
 ) {
     let cell = args.get(0).to_rust_string_lossy(scope);
     let event = NEXT_GATE_EVENT.fetch_add(1, Ordering::Relaxed);
-    let contexts = current_reaction_io_context(scope).zip(
-        operation_continuation_id(scope).and_then(|id| actor_runtime_state(scope).io_context(id)),
-    );
+    let contexts = current_reaction_io_context(scope).zip(operation_context(scope));
     let Some((context, owner_context)) = contexts else {
-        // A promise can retain user code after its event has retired. It must
-        // not borrow the context of whichever event happens to run the stale
-        // reaction's checkpoint.
+        // A promise can retain user code after its event has retired. It
+        // acts for its object's event running this turn, and in any other
+        // object's turn for nobody (`acting_context`): it must not borrow
+        // that other event's context.
         let promise = rejected_promise(scope, RETIRED_INPUT_GATE);
         return_gate_acquisition(scope, rv, event, None, promise);
         return;
@@ -11647,6 +11816,10 @@ pub struct IoContext {
     /// cross-entry input gate adds an explicit claim that prevents this
     /// context's `InFlight` from retiring while its callback still runs.
     continuation: Option<(u64, Weak<ActorRuntimeState>)>,
+    /// The residency of the object this event runs for, carried in its
+    /// continuations' tokens (`ContinuationName`). `None` for an untracked
+    /// context and for an event of no resident cell.
+    residency: Option<Residency>,
     /// This caller's delivery order for each cell it has called. See
     /// `CallOrder` — it is here rather than in a process-wide map because
     /// nothing outside this caller ever reads it.
@@ -11824,6 +11997,14 @@ impl IoContext {
         self.continuation.as_ref().map(|(id, _)| *id)
     }
 
+    fn continuation_name(&self) -> Option<ContinuationName> {
+        let id = self.continuation_id()?;
+        Some(ContinuationName {
+            id,
+            residency: self.residency,
+        })
+    }
+
     fn cpu_limit_ms(&self) -> Option<u32> {
         self.cpu_limit_nanos
             .and_then(|limit| u32::try_from(limit / 1_000_000).ok())
@@ -11921,6 +12102,7 @@ impl IoContext {
     fn with_options(limits: Option<ResourceLimits>, tail_reporting: bool) -> Arc<Self> {
         Arc::new(Self {
             continuation: None,
+            residency: None,
             call_chains: Mutex::new(CallChains::default()),
             events: Mutex::new(IoEventState::default()),
             vfs: OnceLock::new(),
@@ -11950,10 +12132,11 @@ impl IoContext {
         })
     }
 
-    fn tracked(runtime_state: &Arc<ActorRuntimeState>) -> Arc<Self> {
+    fn tracked(runtime_state: &Arc<ActorRuntimeState>, residency: Option<Residency>) -> Arc<Self> {
         let id = allocate_io_context_id();
         let context = Arc::new(Self {
             continuation: Some((id, Arc::downgrade(runtime_state))),
+            residency,
             call_chains: Mutex::new(CallChains::default()),
             events: Mutex::new(IoEventState::default()),
             vfs: OnceLock::new(),
@@ -12328,7 +12511,7 @@ pub struct IoContextRegistryForTest(Arc<ActorRuntimeState>);
 impl IoContextRegistryForTest {
     #[doc(hidden)]
     pub fn track(&self) -> (u64, Arc<IoContext>) {
-        let context = IoContext::tracked(&self.0);
+        let context = IoContext::tracked(&self.0, None);
         let id = context
             .continuation
             .as_ref()
@@ -12531,11 +12714,12 @@ fn op_event_end<'s>(
 }
 
 /// Resolve the request whose code is running, even when its reaction executes
-/// during another request's microtask checkpoint. A missing captured context
-/// is retired, so it must not fall back to the request driving this turn.
+/// during another request's microtask checkpoint. A reaction whose request
+/// has retired falls back to the request driving this turn only when that
+/// request is its own object's, in the same residency (`acting_context`).
 fn reaction_or_current_context(scope: &mut v8::PinScope) -> Option<Arc<IoContext>> {
-    match reaction_continuation_id(scope) {
-        Some(id) => actor_runtime_state(scope).io_context(id),
+    match reaction_continuation_name(scope) {
+        Some(name) => acting_context(&actor_runtime_state(scope), name),
         None => Some(current_context()),
     }
 }
