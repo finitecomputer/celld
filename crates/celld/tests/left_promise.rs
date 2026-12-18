@@ -206,19 +206,20 @@ fn arm(dev: &Dev, object: &str, step_name: &str, key: &str) {
     std::thread::sleep(Duration::from_millis(300));
 }
 
-/// The node refused a continuation's I/O, and the continuation, which
-/// records `key`'s outcome once its subrequest settles, went no further.
+/// The continuation, which records `key`'s outcome and writes once its
+/// subrequest settles, went no further, and the node logged why.
 fn refused(dev: &Dev, object: &str, key: &str) {
+    // Until the refusal is logged, or as long as a subrequest let through
+    // would take to fail to connect and its write to land.
     let deadline = Instant::now() + WITHIN;
-    while !dev.output().contains(REFUSED) {
-        assert!(Instant::now() < deadline, "no refusal logged:\n{}", dev.output());
+    while !dev.output().contains(REFUSED) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
-    // Long enough for a subrequest that was let through to fail to connect.
     std::thread::sleep(Duration::from_millis(500));
     let seen = read_until(dev, object, key, |_| true);
     assert!(seen["outcome"].is_null(), "the refused continuation went on: {seen}\n{}", dev.output());
     assert_eq!(seen["runs"], 0, "it wrote nothing: {seen}");
+    assert!(dev.output().contains(REFUSED), "no refusal logged:\n{}", dev.output());
 }
 
 fn isolate_of(dev: &Dev, object: &str) -> serde_json::Value {
