@@ -533,6 +533,32 @@ pub fn attribute_spawns(from: usize, owner: u64) {
     });
 }
 
+/// Take back, unpolled, every operation added since `from` that no inner
+/// wrapper named, and return their ids.
+///
+/// For a reaction that acts for no event (`js::acting_context`): no driver
+/// may poll its work. Dropping a future that has never been polled cancels
+/// the operation before it starts. The ops an inner wrapper named stay, in
+/// their order, for the events it named.
+pub fn withdraw_spawns(from: usize) -> Vec<u64> {
+    SPAWNS.with(|spawns| {
+        let mut spawns = spawns.borrow_mut();
+        // `from` is a count the same op call read before it ran, and nothing
+        // drains the queue inside one op call.
+        assert!(from <= spawns.len(), "spawns drained during an op call");
+        let added = spawns.split_off(from);
+        let mut withdrawn = Vec::new();
+        for spawn in added {
+            if spawn.owner.is_some() {
+                spawns.push(spawn);
+            } else {
+                withdrawn.push(spawn.id);
+            }
+        }
+        withdrawn
+    })
+}
+
 /// Register an asynchronous operation. The request driver polls the operation.
 pub fn enqueue<T: Into<OpOut>>(
     future: impl Future<Output = Result<T, String>> + Send + 'static,

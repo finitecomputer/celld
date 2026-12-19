@@ -1020,18 +1020,25 @@ fn finish_cell_adoption(tc: &mut v8::PinScope, cell: &str, owned: bool) -> Resul
     // it back.
     let source = format!("__celld.__cell.release({cell:?});");
     run_host_snippet(tc, "adopt failed", &source)?;
+    // The release ends the cell's residency on both edges, and a take-in
+    // begins a new one: a promise the released instance left behind acts for
+    // no event of the next (`acting_context`).
+    let runtime_state = actor_runtime_state(tc);
+    runtime_state.end_residency(cell);
     if !owned {
         // A facet of the root's own class lives in this isolate, and nothing
         // else releases it: its realm and connection would outlive the root.
         for facet in storage::embedded_facets(cell) {
             let source = format!("__celld.__cell.release({facet:?});");
             run_host_snippet(tc, "release failed", &source)?;
+            runtime_state.end_residency(&facet);
             storage::close(&facet);
             crate::ws_registry::ws_close_facet(&facet, "the parent Durable Object was released");
         }
         storage::close(cell);
         return Ok(None);
     }
+    runtime_state.begin_residency(cell);
     let name = storage::get_actor_name(cell).context("read actor name")?;
     register_actor_name(tc, cell, name.as_deref())?;
     Ok(storage::get_alarm(cell))
