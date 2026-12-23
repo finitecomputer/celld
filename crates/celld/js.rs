@@ -119,6 +119,7 @@ pub(crate) use crate::http_streams::retain_first_http_cleanup_panic;
 #[cfg(all(test, celld_internal_tests))]
 pub(crate) use crate::http_streams::settle_http_stream_read;
 pub use crate::http_streams::take_body_stream;
+pub(crate) use crate::http_streams::HandedStreamRefusal;
 #[cfg(all(test, celld_internal_tests))]
 pub(crate) use crate::http_streams::HttpStreamActivityError;
 #[cfg(all(test, celld_internal_tests))]
@@ -139,6 +140,7 @@ pub(crate) use crate::http_streams::HttpTeePump;
 pub(crate) use crate::http_streams::HttpTransferredStream;
 pub use crate::http_streams::RequestBodyGuard;
 pub(crate) use crate::http_streams::ResponseStreamWriter;
+pub(crate) use crate::http_streams::StreamHolder;
 pub(crate) use crate::http_streams::HTTP_STREAM_DONE;
 #[cfg(all(test, celld_internal_tests))]
 pub(crate) use crate::http_streams::HTTP_STREAM_IDLE_TIMEOUT_MS;
@@ -7797,8 +7799,10 @@ fn op_svc_call_impl(
         };
     let body_guard = match body.stream_id() {
         Some(stream_id) => match current_context().transfer_body_stream(stream_id) {
-            Some(guard) => guard,
-            None => return loader_throw(scope, "service binding: the body stream is not owned"),
+            Ok(guard) => guard,
+            Err(refusal) => {
+                return loader_throw(scope, &format!("service binding: {}", refusal.message()))
+            }
         },
         None => RequestBodyGuard::of(&body),
     };
@@ -7837,13 +7841,15 @@ fn op_svc_call_impl(
         reply: tx,
     };
     let stream_service = http_stream_service();
+    // The response stream this op answers with is handed to this request.
+    let stream_holder = current_context().stream_holder();
     // A socket in the reply is handed to this request alone (`ws_mint_bind_token`).
     let receiver = Arc::downgrade(&event_context(scope));
     let id = asyncrt::enqueue(async move {
         let mut cancel_guard = cancel_guard;
         gated_channel_send(gate, &SVC_CALL_TX, request, "no service binding channel").await?;
         let result = match rx.await {
-            Ok(Ok(response)) => encode_http_response(response, Some(&receiver), &stream_service),
+            Ok(Ok(response)) => encode_http_response(response, Some(&receiver), &stream_service, stream_holder),
             Ok(Err(error)) => Err(format!("{error}")),
             Err(error) => Err(format!("service dropped: {error}")),
         };
@@ -8463,14 +8469,18 @@ fn op_loader_fetch(
     };
     let mut body_guard = match body.stream_id() {
         Some(stream_id) => match current_context().transfer_body_stream(stream_id) {
-            Some(guard) => guard,
-            None => return loader_throw(scope, "worker loader: the body stream is not owned"),
+            Ok(guard) => guard,
+            Err(refusal) => {
+                return loader_throw(scope, &format!("worker loader: {}", refusal.message()))
+            }
         },
         None => RequestBodyGuard::of(&body),
     };
     let loaded = owned_loader_state(scope, id);
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Service);
     let stream_service = http_stream_service();
+    // The response stream this op answers with is handed to this request.
+    let stream_holder = current_context().stream_holder();
     let async_id = asyncrt::enqueue(async move {
         let mut cancel_guard = cancel_guard;
         // The child's own `IoContext` has an empty egress stack, so nothing
@@ -8521,7 +8531,7 @@ fn op_loader_fetch(
         // context. That context owns an unread body tail through its
         // waitUntil work.
         body_guard.disarm();
-        encode_http_response(response, None, &stream_service)
+        encode_http_response(response, None, &stream_service, stream_holder)
     });
     let response = promise_for(scope, async_id);
     if let Some(request_id) = cancel_id {
@@ -9147,8 +9157,10 @@ fn op_facet_fetch(
         };
     let mut body_guard = match body.stream_id() {
         Some(stream_id) => match current_context().transfer_body_stream(stream_id) {
-            Some(guard) => guard,
-            None => return loader_throw(scope, "facet: the body stream is not owned"),
+            Ok(guard) => guard,
+            Err(refusal) => {
+                return loader_throw(scope, &format!("facet: {}", refusal.message()))
+            }
         },
         None => RequestBodyGuard::of(&body),
     };
@@ -9165,6 +9177,8 @@ fn op_facet_fetch(
     let host = FacetHost::of(scope, loader);
     let trace = current_trace_context(scope);
     let stream_service = http_stream_service();
+    // The response stream this op answers with is handed to this request.
+    let stream_holder = current_context().stream_holder();
     // A socket in the reply is handed to this request alone (`ws_mint_bind_token`).
     let receiver = Arc::downgrade(&event_context(scope));
     let async_id = asyncrt::enqueue(async move {
@@ -9212,7 +9226,7 @@ fn op_facet_fetch(
                 };
                 facet.gate_response(socket).await?;
                 facet.attach_websocket(&response);
-                encode_http_response(response, Some(&receiver), &stream_service)
+                encode_http_response(response, Some(&receiver), &stream_service, stream_holder)
             }
             Ok(Err(error)) => Err(format!("{error}")),
             Err(_) => match driving.await {
@@ -9436,8 +9450,10 @@ fn op_do_call_impl(
         };
     let body_guard = match body.stream_id() {
         Some(stream_id) => match current_context().transfer_body_stream(stream_id) {
-            Some(guard) => guard,
-            None => return loader_throw(scope, "durable object: the body stream is not owned"),
+            Ok(guard) => guard,
+            Err(refusal) => {
+                return loader_throw(scope, &format!("durable object: {}", refusal.message()))
+            }
         },
         None => RequestBodyGuard::of(&body),
     };
@@ -9472,12 +9488,14 @@ fn op_do_call_impl(
         parent: current_trace_context(scope),
     };
     let stream_service = http_stream_service();
+    // The response stream this op answers with is handed to this request.
+    let stream_holder = current_context().stream_holder();
     // A socket in the reply is handed to this request alone (`ws_mint_bind_token`).
     let receiver = Arc::downgrade(&event_context(scope));
     let id = asyncrt::enqueue(async move {
         gated_channel_send(gate, &DO_CALL_TX, request, "no proxy channel").await?;
         let result = match rx.await {
-            Ok(Ok(response)) => encode_http_response(response, Some(&receiver), &stream_service),
+            Ok(Ok(response)) => encode_http_response(response, Some(&receiver), &stream_service, stream_holder),
             Ok(Err(e)) => Err(format!("{e}")),
             Err(e) => Err(format!("proxy dropped: {e}")),
         };
@@ -9746,8 +9764,10 @@ fn op_fetch(
     let cancellable = args.get(6).boolean_value(scope);
     let mut body_guard = match body.as_ref().and_then(RequestBody::stream_id) {
         Some(stream_id) => match current_context().transfer_body_stream(stream_id) {
-            Some(guard) => guard,
-            None => return loader_throw(scope, "fetch: the body stream is not owned"),
+            Ok(guard) => guard,
+            Err(refusal) => {
+                return loader_throw(scope, &format!("fetch: {}", refusal.message()))
+            }
         },
         None => RequestBodyGuard(None),
     };
@@ -9789,6 +9809,8 @@ fn op_fetch(
             reply: tx,
         };
         let stream_service = http_stream_service();
+        // The response stream this op answers with is handed to this request.
+        let stream_holder = current_context().stream_holder();
         // A socket in the reply is handed to this request alone (`ws_mint_bind_token`).
         let receiver = Arc::downgrade(&event_context(scope));
         let id = asyncrt::enqueue(async move {
@@ -9796,7 +9818,7 @@ fn op_fetch(
             gated_channel_send(gate, &SVC_CALL_TX, request, "no service binding channel").await?;
             let result = match rx.await {
                 Ok(Ok(response)) => {
-                    encode_http_response(response, Some(&receiver), &stream_service)
+                    encode_http_response(response, Some(&receiver), &stream_service, stream_holder)
                 }
                 Ok(Err(error)) => Err(format!("{error}")),
                 Err(error) => Err(format!("globalOutbound Fetcher dropped: {error}")),
@@ -9876,6 +9898,8 @@ fn op_fetch(
         (None, None, None)
     };
     let stream_service = http_stream_service();
+    // The response stream this op answers with is handed to this request.
+    let stream_holder = current_context().stream_holder();
     let id = asyncrt::enqueue(async move {
         // Held, not disarmed: this op has several early returns, and the guard
         // removes its registry entry on every one of them when it drops. The
@@ -9987,9 +10011,10 @@ fn op_fetch(
                         )
                     })
                     .collect::<Vec<_>>();
-                let Some(stream_id) = stream_service.register_source(HttpStreamSource::Stream(
-                    crate::http_streams::response_body_stream(resp),
-                )) else {
+                let Some(stream_id) = stream_service.register_handed(
+                    HttpStreamSource::Stream(crate::http_streams::response_body_stream(resp)),
+                    stream_holder,
+                ) else {
                     let error = format!("fetch: {HTTP_STREAM_REGISTRATION_CLOSED}");
                     finish(false, Some(status), Some(error.clone()));
                     return Err(error);
@@ -10051,12 +10076,14 @@ fn op_asset_fetch(
             .is_ok()
     });
     let stream_service = http_stream_service();
+    // The response stream this op answers with is handed to this request.
+    let stream_holder = current_context().stream_holder();
     let id = asyncrt::enqueue(async move {
         if !sent {
             return Err("no asset resolver channel".to_string());
         }
         match rx.await {
-            Ok(Ok(response)) => encode_http_response(response, None, &stream_service),
+            Ok(Ok(response)) => encode_http_response(response, None, &stream_service, stream_holder),
             Ok(Err(error)) => Err(format!("asset fetch: {error}")),
             Err(error) => Err(format!("asset resolver dropped: {error}")),
         }
@@ -10067,8 +10094,9 @@ fn op_asset_fetch(
 fn tee_http_stream(
     service: &Arc<HttpStreamService>,
     source: HttpTransferredStream,
+    holder: Option<StreamHolder>,
 ) -> Result<(u64, u64), &'static str> {
-    let (ids, pump) = prepare_http_stream_tee(service, source)?;
+    let (ids, pump) = prepare_http_stream_tee(service, source, holder)?;
     asyncrt::op_handle().spawn(pump);
     Ok(ids)
 }
@@ -10097,6 +10125,9 @@ fn op_http_stream_tee(
 ) {
     let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
     let service = http_stream_service();
+    // Read before the checkout: branches of a stream handed to a request are
+    // handed to it too.
+    let holder = service.holder_of(stream_id);
     let source = service.checkout_transfer(stream_id, None).ok();
     let Some(source) = source else {
         let message = v8::String::new(scope, "response stream is no longer available").unwrap();
@@ -10104,7 +10135,7 @@ fn op_http_stream_tee(
         scope.throw_exception(exception);
         return;
     };
-    let ids = match tee_http_stream(&service, source) {
+    let ids = match tee_http_stream(&service, source, holder) {
         Ok(ids) => ids,
         Err(error) => {
             let message = v8::String::new(scope, error).unwrap();
@@ -11697,6 +11728,10 @@ pub struct IoContext {
     /// an id out before its target takes ownership, so only one request can
     /// reclaim an unread tail.
     body_streams: Mutex<HashMap<u64, HttpStreamClaim>>,
+    /// The holder each response stream this request receives is handed to
+    /// (`StreamHolder`): the request may pass such a stream on as a body,
+    /// and no other request may.
+    stream_holder: StreamHolder,
     /// Output-gate capture. While a `webSocketMessage` runs, the frames it
     /// sends are collected here instead of reaching the wire, so the shell
     /// can hold them until the message's write is durable. A stack, so a
@@ -11930,6 +11965,7 @@ impl IoContext {
             input_gates: Mutex::new(InputGateClaims::default()),
             cross_entry_gates: CrossEntryGateClaims::default(),
             body_streams: Mutex::new(HashMap::new()),
+            stream_holder: StreamHolder::allocate(),
             ws_capture: Mutex::new(Vec::new()),
             egress: Mutex::new(Vec::new()),
             handed: Mutex::new(Some(Vec::new())),
@@ -11963,6 +11999,7 @@ impl IoContext {
             input_gates: Mutex::new(InputGateClaims::default()),
             cross_entry_gates: CrossEntryGateClaims::default(),
             body_streams: Mutex::new(HashMap::new()),
+            stream_holder: StreamHolder::allocate(),
             ws_capture: Mutex::new(Vec::new()),
             egress: Mutex::new(Vec::new()),
             handed: Mutex::new(Some(Vec::new())),
@@ -12249,11 +12286,28 @@ impl IoContext {
         drop(replaced);
     }
 
-    fn transfer_body_stream(&self, stream_id: u64) -> Option<RequestBodyGuard> {
-        let claim = self.body_streams.lock().unwrap().remove(&stream_id)?;
-        // Move the exact service claim into the guard. A later asynchronous
-        // drop cannot resolve through another ambient Domain.
-        Some(RequestBodyGuard::transferred(claim))
+    pub(crate) fn stream_holder(&self) -> StreamHolder {
+        self.stream_holder
+    }
+
+    /// Take a stream this request may pass on as a subrequest's body: its
+    /// own body (or a tee branch of it), or a response stream handed to it
+    /// (R2's, `fetch`'s, an object's answer), as workerd lets the request
+    /// that holds a stream send it on. Either way the guard holds the one
+    /// claim, so the target owns the unread tail and a failed dispatch
+    /// reclaims it.
+    fn transfer_body_stream(
+        &self,
+        stream_id: u64,
+    ) -> Result<RequestBodyGuard, HandedStreamRefusal> {
+        let owned = self.body_streams.lock().unwrap().remove(&stream_id);
+        if let Some(claim) = owned {
+            // Move the exact service claim into the guard. A later
+            // asynchronous drop cannot resolve through another ambient Domain.
+            return Ok(RequestBodyGuard::transferred(claim));
+        }
+        let claim = http_stream_service().claim_handed(stream_id, self.stream_holder)?;
+        Ok(RequestBodyGuard::transferred(claim))
     }
 
     /// Replace one request-owned source with the two sources created by a
