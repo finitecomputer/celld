@@ -49,6 +49,33 @@ export class Box {
   }
 }
 
+// One request waits with its R2 body; another opens the gate, so the
+// waiter resumes in the opener's turn and hands on its own stream there.
+export class Gate {
+  constructor(state, env) { this.env = env; this.opened = null; this.finished = null; }
+  async fetch(request) {
+    if (new URL(request.url).pathname === "/wait") {
+      const object = await this.env.BUCKET.get("blob");
+      let done;
+      this.finished = new Promise((resolve) => { done = resolve; });
+      await new Promise((resolve) => { this.opened = resolve; });
+      try {
+        return await this.env.BOX.getByName("box").fetch("https://box/", {
+          method: "PUT", body: object.body, headers: { "content-length": String(object.size) },
+        });
+      } finally {
+        done();
+      }
+    }
+    if (!this.opened) return new Response("nobody waits");
+    this.opened();
+    this.opened = null;
+    // the opener stays until the waiter has sent its body
+    await this.finished;
+    return new Response("opened");
+  }
+}
+
 export class Echo extends WorkerEntrypoint {
   async fetch(request) { return seen(request); }
 }
@@ -126,6 +153,30 @@ export default {
           } catch (error) {
             return Response.json({ first, second: String(error?.message ?? error) });
           }
+        }
+        case "again": {
+          // the host's own refusal: a fresh stream renamed as one already sent
+          const object = await env.BUCKET.get("blob");
+          const id = object.body.__celldStreamId;
+          const first = await (await put(object.body, object.size)).json();
+          const other = (await env.BUCKET.get("blob")).body;
+          other.__celldStreamId = id;
+          try {
+            await put(other, object.size);
+            return Response.json({ first, second: "sent" });
+          } catch (error) {
+            return Response.json({ first, second: String(error?.message ?? error) });
+          }
+        }
+        case "gated": {
+          // a request's continuation resumed in another request's turn
+          const gate = env.GATE.getByName(`gate-${size}`);
+          const waiting = gate.fetch("https://gate/wait");
+          for (let i = 0; i < 500; i++) {
+            if ((await (await gate.fetch("https://gate/open")).text()) === "opened") return await waiting;
+            await new Promise((resolve) => setTimeout(resolve, 10));
+          }
+          return fail("nobody waited at the gate");
         }
         case "keep":
           kept = (await env.BUCKET.get("blob")).body;
@@ -230,7 +281,7 @@ fn serve_blobs() -> u16 {
 #[test]
 fn a_response_body_is_handed_on_by_the_request_that_received_it() {
     let dir = tempfile::tempdir().unwrap();
-    project(dir.path(), WORKER, &[("BOX", "Box")]);
+    project(dir.path(), WORKER, &[("BOX", "Box"), ("GATE", "Gate")]);
     let config = dir.path().join("wrangler.jsonc");
     let with_bindings = std::fs::read_to_string(&config).unwrap().replace(
         r#""durable_objects""#,
@@ -288,10 +339,21 @@ fn a_response_body_is_handed_on_by_the_request_that_received_it() {
             "fetched, {size}"
         );
 
+        // valid: a request whose code resumes in another request's turn
+        // (a promise the other resolved) still hands on its own stream
+        assert_eq!(ok(&format!("how=gated&size={size}")), arrived(&bytes), "gated, {size}");
+
         // replay: a body sent once is not sent again; the first arrived
         let twice = ok(&format!("how=twice&size={size}"));
         assert_eq!(twice["first"], arrived(&bytes), "twice, {size}: {twice}");
         assert_ne!(twice["second"], "sent", "twice, {size}: {twice}");
+        // and the host refuses it by its id, whatever stream carries it
+        let again = ok(&format!("how=again&size={size}"));
+        assert_eq!(again["first"], arrived(&bytes), "again, {size}: {again}");
+        assert_eq!(
+            again["second"], "durable object: the body stream is gone (read, cancelled or expired)",
+            "again, {size}: {again}"
+        );
 
         // invalid: a stream another request received is not this one's,
         // by the stream or by its id; it stays unread for its own request

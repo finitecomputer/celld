@@ -93,7 +93,7 @@ pub(super) fn op_r2_get(
         .map_err(|error| format!("invalid R2 get options: {error}"));
     let stream_service = http_stream_service();
     // The response stream this op answers with is handed to this request.
-    let stream_holder = super::current_context().stream_holder();
+    let stream_holder = super::event_context(scope).stream_holder();
     let id = asyncrt::enqueue(async move {
         let request = request?;
         let range = request

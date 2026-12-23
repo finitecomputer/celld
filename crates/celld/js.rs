@@ -7798,7 +7798,7 @@ fn op_svc_call_impl(
             }
         };
     let body_guard = match body.stream_id() {
-        Some(stream_id) => match current_context().transfer_body_stream(stream_id) {
+        Some(stream_id) => match event_context(scope).transfer_body_stream(stream_id) {
             Ok(guard) => guard,
             Err(refusal) => {
                 return loader_throw(scope, &format!("service binding: {}", refusal.message()))
@@ -7841,8 +7841,9 @@ fn op_svc_call_impl(
         reply: tx,
     };
     let stream_service = http_stream_service();
-    // The response stream this op answers with is handed to this request.
-    let stream_holder = current_context().stream_holder();
+    // The response stream this op answers with is handed to the request whose
+    // code asked (`event_context`), as a socket in the reply is.
+    let stream_holder = event_context(scope).stream_holder();
     // A socket in the reply is handed to this request alone (`ws_mint_bind_token`).
     let receiver = Arc::downgrade(&event_context(scope));
     let id = asyncrt::enqueue(async move {
@@ -8468,7 +8469,7 @@ fn op_loader_fetch(
         (None, None)
     };
     let mut body_guard = match body.stream_id() {
-        Some(stream_id) => match current_context().transfer_body_stream(stream_id) {
+        Some(stream_id) => match event_context(scope).transfer_body_stream(stream_id) {
             Ok(guard) => guard,
             Err(refusal) => {
                 return loader_throw(scope, &format!("worker loader: {}", refusal.message()))
@@ -8479,8 +8480,9 @@ fn op_loader_fetch(
     let loaded = owned_loader_state(scope, id);
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Service);
     let stream_service = http_stream_service();
-    // The response stream this op answers with is handed to this request.
-    let stream_holder = current_context().stream_holder();
+    // The response stream this op answers with is handed to the request whose
+    // code asked (`event_context`), as a socket in the reply is.
+    let stream_holder = event_context(scope).stream_holder();
     let async_id = asyncrt::enqueue(async move {
         let mut cancel_guard = cancel_guard;
         // The child's own `IoContext` has an empty egress stack, so nothing
@@ -9156,7 +9158,7 @@ fn op_facet_fetch(
             Err(error) => return loader_throw(scope, &format!("facet headers: {error}")),
         };
     let mut body_guard = match body.stream_id() {
-        Some(stream_id) => match current_context().transfer_body_stream(stream_id) {
+        Some(stream_id) => match event_context(scope).transfer_body_stream(stream_id) {
             Ok(guard) => guard,
             Err(refusal) => {
                 return loader_throw(scope, &format!("facet: {}", refusal.message()))
@@ -9177,8 +9179,9 @@ fn op_facet_fetch(
     let host = FacetHost::of(scope, loader);
     let trace = current_trace_context(scope);
     let stream_service = http_stream_service();
-    // The response stream this op answers with is handed to this request.
-    let stream_holder = current_context().stream_holder();
+    // The response stream this op answers with is handed to the request whose
+    // code asked (`event_context`), as a socket in the reply is.
+    let stream_holder = event_context(scope).stream_holder();
     // A socket in the reply is handed to this request alone (`ws_mint_bind_token`).
     let receiver = Arc::downgrade(&event_context(scope));
     let async_id = asyncrt::enqueue(async move {
@@ -9449,7 +9452,7 @@ fn op_do_call_impl(
             }
         };
     let body_guard = match body.stream_id() {
-        Some(stream_id) => match current_context().transfer_body_stream(stream_id) {
+        Some(stream_id) => match event_context(scope).transfer_body_stream(stream_id) {
             Ok(guard) => guard,
             Err(refusal) => {
                 return loader_throw(scope, &format!("durable object: {}", refusal.message()))
@@ -9488,8 +9491,9 @@ fn op_do_call_impl(
         parent: current_trace_context(scope),
     };
     let stream_service = http_stream_service();
-    // The response stream this op answers with is handed to this request.
-    let stream_holder = current_context().stream_holder();
+    // The response stream this op answers with is handed to the request whose
+    // code asked (`event_context`), as a socket in the reply is.
+    let stream_holder = event_context(scope).stream_holder();
     // A socket in the reply is handed to this request alone (`ws_mint_bind_token`).
     let receiver = Arc::downgrade(&event_context(scope));
     let id = asyncrt::enqueue(async move {
@@ -9763,7 +9767,7 @@ fn op_fetch(
     // request it asked for.
     let cancellable = args.get(6).boolean_value(scope);
     let mut body_guard = match body.as_ref().and_then(RequestBody::stream_id) {
-        Some(stream_id) => match current_context().transfer_body_stream(stream_id) {
+        Some(stream_id) => match event_context(scope).transfer_body_stream(stream_id) {
             Ok(guard) => guard,
             Err(refusal) => {
                 return loader_throw(scope, &format!("fetch: {}", refusal.message()))
@@ -9809,8 +9813,9 @@ fn op_fetch(
             reply: tx,
         };
         let stream_service = http_stream_service();
-        // The response stream this op answers with is handed to this request.
-        let stream_holder = current_context().stream_holder();
+        // The response stream this op answers with is handed to the request whose
+    // code asked (`event_context`), as a socket in the reply is.
+        let stream_holder = event_context(scope).stream_holder();
         // A socket in the reply is handed to this request alone (`ws_mint_bind_token`).
         let receiver = Arc::downgrade(&event_context(scope));
         let id = asyncrt::enqueue(async move {
@@ -9898,8 +9903,9 @@ fn op_fetch(
         (None, None, None)
     };
     let stream_service = http_stream_service();
-    // The response stream this op answers with is handed to this request.
-    let stream_holder = current_context().stream_holder();
+    // The response stream this op answers with is handed to the request whose
+    // code asked (`event_context`), as a socket in the reply is.
+    let stream_holder = event_context(scope).stream_holder();
     let id = asyncrt::enqueue(async move {
         // Held, not disarmed: this op has several early returns, and the guard
         // removes its registry entry on every one of them when it drops. The
@@ -10076,8 +10082,9 @@ fn op_asset_fetch(
             .is_ok()
     });
     let stream_service = http_stream_service();
-    // The response stream this op answers with is handed to this request.
-    let stream_holder = current_context().stream_holder();
+    // The response stream this op answers with is handed to the request whose
+    // code asked (`event_context`), as a socket in the reply is.
+    let stream_holder = event_context(scope).stream_holder();
     let id = asyncrt::enqueue(async move {
         if !sent {
             return Err("no asset resolver channel".to_string());
