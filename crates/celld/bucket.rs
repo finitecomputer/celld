@@ -655,7 +655,8 @@ impl Bucket {
     }
 
     /// The body of [`Self::open`], taking the cloud configuration instead
-    /// of deriving it from the `GOOGLE_*` and `AZURE_*` environments. A
+    /// of deriving it from the `AWS_*`, `GOOGLE_*` and `AZURE_*`
+    /// environments (fork: `AWS_*` too, for the sealed bucket's counter). A
     /// caller that passes explicit sources is independent of that
     /// environment.
     #[doc(hidden)]
@@ -667,7 +668,60 @@ impl Bucket {
         app: Option<&str>,
         sources: CloudSources,
     ) -> anyhow::Result<Bucket> {
+        Self::open_sealable(bucket, endpoint, region, credentials, app, sources, true)
+    }
+
+    /// fork: a bucket never sealed, whatever `CELLD_BUCKET_SEAL` says: a
+    /// migration's plain source.
+    pub fn open_unsealed(
+        bucket: &str,
+        endpoint: Option<&str>,
+        region: &str,
+        credentials: Option<StaticCredentials>,
+        app: Option<&str>,
+    ) -> anyhow::Result<Bucket> {
+        Self::open_sealable(bucket, endpoint, region, credentials, app, CloudSources::from_process(), false)
+    }
+
+    /// fork: the sealed bucket's counter (sealed_bucket.rs): never sealed,
+    /// and made from its own configuration alone. The fleet's environment
+    /// (`AWS_ENDPOINT_URL`, `AWS_SESSION_TOKEN`, a role's settings) would
+    /// send it to the fleet's provider, or sign it as the fleet, and the
+    /// counter is in another bucket behind other credentials so that no
+    /// holder of the fleet's can roll both back. An omitted endpoint is AWS.
+    pub fn open_counter(
+        bucket: &str,
+        endpoint: Option<&str>,
+        region: &str,
+        credentials: StaticCredentials,
+        app: Option<&str>,
+    ) -> anyhow::Result<Bucket> {
+        Self::open_sealable(bucket, endpoint, region, Some(credentials), app, CloudSources::none(), false)
+    }
+
+    /// The conditional-write client, for a caller that writes its own
+    /// objects (the sealed bucket's counter).
+    pub(crate) fn cas_store(&self) -> Arc<dyn ObjectStore> {
+        self.cas_store.clone()
+    }
+
+    /// The store's path of a caller's key.
+    pub(crate) fn path_of(&self, key: &str) -> Path {
+        Path::from(self.key(key).as_str())
+    }
+
+    fn open_sealable(
+        bucket: &str,
+        endpoint: Option<&str>,
+        region: &str,
+        credentials: Option<StaticCredentials>,
+        app: Option<&str>,
+        sources: CloudSources,
+        sealable: bool,
+    ) -> anyhow::Result<Bucket> {
         let CloudSources {
+            s3: s3_builder,
+            s3_endpoint: env_endpoint,
             gcs: gcs_builder,
             azure: azure_env,
         } = sources;
@@ -731,8 +785,8 @@ impl Bucket {
                 // NoSuchBucket that names the key prefix, pointing well
                 // away from the cause. An explicit argument (--endpoint /
                 // S3_ENDPOINT, resolved by the caller) still wins.
-                let endpoint = endpoint.map(str::to_string).or_else(resolve_env_endpoint);
-                let mut builder = AmazonS3Builder::from_env()
+                let endpoint = endpoint.map(str::to_string).or(env_endpoint);
+                let mut builder = s3_builder
                     .with_bucket_name(bucket)
                     .with_region(region)
                     .with_conditional_put(S3ConditionalPut::ETagMatch)
@@ -825,6 +879,21 @@ impl Bucket {
             StorageBackend::Local => {
                 unreachable!("the local development store has its own constructor")
             }
+        };
+        // fork: the sealed fleet bucket, when CELLD_BUCKET_SEAL names one
+        // (docs/services/sealed-bucket.md): one store per bucket and prefix
+        // in the process, over both clients.
+        let sealed = match sealable {
+            true => crate::sealed_bucket::wrap(bucket, &prefix, store.clone(), cas_store.clone())?,
+            false => None,
+        };
+        let (store, paginated, cas_store) = match sealed {
+            Some(sealed) => (
+                Arc::new(sealed.clone()) as Arc<dyn ObjectStore>,
+                Arc::new(sealed.clone()) as Arc<dyn PaginatedListStore>,
+                Arc::new(sealed) as Arc<dyn ObjectStore>,
+            ),
+            None => (store, paginated, cas_store),
         };
         Ok(Bucket {
             store,
@@ -1925,11 +1994,14 @@ impl AzureEnv {
 }
 
 /// The cloud configuration [`Bucket::open`] derives from the process
-/// environment: the GCS builder, and the `AZURE_*` variables. Bundled so
-/// the seam that makes construction environment-independent stays one
-/// parameter as backends are added.
+/// environment: the S3 builder and the endpoint its `AWS_*` variables name,
+/// the GCS builder, and the `AZURE_*` variables. Bundled so the seam that
+/// makes construction environment-independent stays one parameter as
+/// backends are added.
 #[doc(hidden)]
 pub struct CloudSources {
+    pub s3: AmazonS3Builder,
+    pub s3_endpoint: Option<String>,
     pub gcs: GoogleCloudStorageBuilder,
     pub azure: AzureEnv,
 }
@@ -1937,8 +2009,21 @@ pub struct CloudSources {
 impl CloudSources {
     fn from_process() -> CloudSources {
         CloudSources {
+            s3: AmazonS3Builder::from_env(),
+            s3_endpoint: resolve_env_endpoint(),
             gcs: GoogleCloudStorageBuilder::from_env(),
             azure: AzureEnv::from_process(),
+        }
+    }
+
+    /// fork: none of the environment: a client made from its caller's
+    /// arguments alone (the sealed bucket's counter, `Bucket::open_counter`).
+    fn none() -> CloudSources {
+        CloudSources {
+            s3: AmazonS3Builder::new(),
+            s3_endpoint: None,
+            gcs: GoogleCloudStorageBuilder::new(),
+            azure: AzureEnv::default(),
         }
     }
 }
