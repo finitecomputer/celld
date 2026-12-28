@@ -67,10 +67,11 @@ already has a file can tell whether a fragment stores it.
 - **Two writers.** Every object write is conditional on the version the
   index holds, and every commit on the counter's last ETag. A second
   process loses one of the two, and then refuses every further call,
-  reads included, since its index is stale. A delete removes only the
-  version its process's index names, and a name that index does not hold
-  is left alone; another version is settled as a read settles it, where a
-  stale process is fenced, so it removes nothing another wrote. A losing
+  reads included, since its index is stale. A delete first checks that
+  the counter is still at its process's last commit, so a process another
+  has moved past is fenced before it removes anything; it then removes only
+  the version its index names, and a name that index does not hold is left
+  alone; another version is settled as a read settles it. A losing
   process's write that reached the bucket before its commit was refused
   opens under the key, as the home's own write cut short does, and is
   adopted when read: the store cannot tell the two apart.
@@ -169,6 +170,7 @@ only once the node has served from the sealed form.
 
 - Each write waits for one more conditional write (the counter) after its
   object's write. Concurrent writes share it.
+- Each delete reads the object's head and the counter before its DELETE.
 - The previous commit's journal record is written before the next commit:
   about one more PUT per commit.
 - The index is in memory: about 200 bytes an object, up to 4,000,000
@@ -191,8 +193,13 @@ only once the node has served from the sealed form.
   object, and the next read refuses it rather than serving it.
 - **Availability.** Whoever holds the bucket can delete objects. The node
   then refuses to serve; it does not serve something else.
-- **A delete's last moment.** A delete checks the bucket holds the version
-  its index names, then deletes by name: S3 has no conditional delete
-  here. A second process that writes that name in between (milliseconds)
-  loses its write. celld's ownership leases keep two nodes off one cell;
-  the counter is the second line, not this.
+- **A delete's last moment.** A delete checks that its process's last
+  commit is still the counter's and that the bucket holds the version its
+  index names, then deletes by name: S3 has no conditional delete here. A
+  second process that commits or writes that name in between
+  (milliseconds) can lose that write. celld's ownership leases keep two
+  nodes off one cell; the counter is the second line, not this.
+- **A versioned bucket's delete cut short.** There the DELETE leaves a
+  delete marker, and a read asks for the index's version by its id, so a
+  delete cut short before its commit is as if it never ran: the object
+  reads as before until it is deleted again.

@@ -798,9 +798,27 @@ async fn a_retried_delete_is_ok_only_once_committed() {
     bucket.journals.store(2, Ordering::SeqCst);
     first.put(&p("y"), "beside it".into()).await.unwrap();
     assert!(first.delete(&p("x")).await.is_err());
-    // The retry answers Ok only once the delete is the counter's.
+    // The retry answers Ok only once the delete is the counter's: a fresh
+    // process's index (its listing, which adopts nothing) holds no x.
     first.delete(&p("x")).await.unwrap();
     let restarted = store();
+    let listed: Vec<String> = restarted.list(None).map_ok(|m| m.location.to_string()).try_collect().await.unwrap();
+    assert_eq!(listed, vec!["y".to_string()]);
     assert!(matches!(read(&restarted, "x").await, Err(Error::NotFound { .. })));
     assert_eq!(read(&restarted, "y").await.unwrap(), "beside it");
+}
+
+#[tokio::test]
+async fn a_stale_process_deletes_nothing_even_of_a_version_it_knows() {
+    let world = World::new();
+    world.store().put(&p("x"), "both know it".into()).await.unwrap();
+    // Two processes at one commit; the live one moves the counter on.
+    let (stale, live) = (world.store(), world.store());
+    assert_eq!(read(&stale, "x").await.unwrap(), "both know it");
+    live.put(&p("y"), "the live one's".into()).await.unwrap();
+    // x is as the stale index names it, but the stale one is fenced first.
+    let refused = stale.delete(&p("x")).await.unwrap_err();
+    assert!(matches!(sealed(&refused), Some(SealError::Fenced(_))), "{refused}");
+    assert_eq!(read(&live, "x").await.unwrap(), "both know it");
+    assert_eq!(read(&world.store(), "x").await.unwrap(), "both know it");
 }

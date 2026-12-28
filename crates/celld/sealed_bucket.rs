@@ -994,9 +994,26 @@ impl Core {
             Err(error) => return Err(error),
         };
         let Some(held) = held else { return Ok(()) };
+        self.still_the_writer(live).await?;
         self.inner.delete(location).await?;
         let ticket = self.stage(live, Change::Delete { name }, Some(held));
         self.commit(live, ticket).await
+    }
+
+    /// Refuses, fenced, unless this process's last commit is still the
+    /// counter's. A bucket's DELETE is not conditional, so a process another
+    /// has moved the counter past (a stale one) would otherwise remove an
+    /// object the other still holds, and learn it was fenced only at its
+    /// commit. Under the chain's lock, so no commit of this process's own
+    /// moves the counter meanwhile.
+    async fn still_the_writer(&self, live: &Live) -> object_store::Result<()> {
+        let chain = live.chain.lock().await;
+        let counter = self.read_counter().await?.and_then(|(_, etag)| etag);
+        if counter != chain.token {
+            drop(chain);
+            return Err(self.poison(live, SealError::Fenced("another process moved the counter past this one's last commit: it deletes nothing".into())));
+        }
+        Ok(())
     }
 
     /// The index's objects under `prefix` (a key prefix, not a path's).
