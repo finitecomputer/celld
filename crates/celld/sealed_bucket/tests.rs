@@ -656,8 +656,8 @@ fn the_counter_takes_nothing_from_the_environment() {
         let bucket = open_counter(&counter).unwrap();
         let path = bucket.path_of(&counter.name);
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let read = runtime.block_on(bucket.cas_store().get(&path)).map(|_| ());
-        println!("the counter's read: {read:?}");
+        // Its answer is not the test: whom it asked, and how, is.
+        let _ = runtime.block_on(bucket.cas_store().get(&path));
         return;
     }
     const NOT_FOUND: &str = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -680,7 +680,8 @@ fn the_counter_takes_nothing_from_the_environment() {
             .output()
             .unwrap();
         let out = String::from_utf8_lossy(&output.stdout).into_owned();
-        assert!(output.status.success() && out.contains("the counter's read"), "the child: {out}{}", String::from_utf8_lossy(&output.stderr));
+        // libtest's own count: the child ran this test, and only it.
+        assert!(output.status.success() && out.contains("test result: ok. 1 passed"), "the child: {out}{}", String::from_utf8_lossy(&output.stderr));
     };
 
     // Its own endpoint, signed with its own key and nothing else.
