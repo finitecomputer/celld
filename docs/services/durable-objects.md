@@ -126,6 +126,11 @@ budget (`CELLD_HANDLER_BUDGET_S`, default 300 seconds).
   rename, a class delete, and a class transfer stop the deployment.
 - A Durable Object event keeps pending I/O active after the handler returns, so
   a timer or a subrequest does not require `ctx.waitUntil()`.
+- A promise an earlier event of the object left behind, settled by a later
+  event, does its I/O for the object's running event, as workerd shares an
+  object's I/O among its requests. One that runs in another object's event, or
+  once its object has left the isolate, gets no I/O: what it starts never
+  settles, and celld logs `retired_continuation_refused`.
 - The imported `waitUntil()` and `ctx.waitUntil()` can add work while previously
   registered background work remains active.
 - An RPC stub cannot cross an isolate boundary. See
