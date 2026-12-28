@@ -699,3 +699,108 @@ fn the_counter_takes_nothing_from_the_environment() {
     assert!(tunnels.first().is_some_and(|h| h.starts_with("CONNECT counter-bucket.s3.counter-region.amazonaws.com:443 ")), "{tunnels:?}");
     assert!(fleet_heads.lock().unwrap().is_empty(), "the fleet's endpoint was asked: {:?}", fleet_heads.lock().unwrap());
 }
+
+/// Memory that fails on cue: its next `deletes` DELETEs, and its next
+/// `journals` PUTs of a journal record.
+#[derive(Debug, Default)]
+struct Flaky {
+    inner: InMemory,
+    deletes: AtomicU64,
+    journals: AtomicU64,
+}
+
+impl fmt::Display for Flaky {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Flaky")
+    }
+}
+
+fn spend(left: &AtomicU64) -> bool {
+    left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok()
+}
+
+fn flaked(location: &Path) -> Error {
+    Error::Generic { store: "flaky", source: format!("{location}: the bucket did not answer").into() }
+}
+
+#[async_trait]
+impl ObjectStore for Flaky {
+    async fn put_opts(&self, location: &Path, payload: PutPayload, options: PutOptions) -> object_store::Result<PutResult> {
+        if location.as_ref().contains("/journal/") && spend(&self.journals) {
+            return Err(flaked(location));
+        }
+        self.inner.put_opts(location, payload, options).await
+    }
+
+    async fn put_multipart_opts(&self, location: &Path, options: PutMultipartOptions) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, options).await
+    }
+
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> object_store::Result<GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    async fn delete(&self, location: &Path) -> object_store::Result<()> {
+        if spend(&self.deletes) {
+            return Err(flaked(location));
+        }
+        self.inner.delete(location).await
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> futures_util::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy(&self, from: &Path, to: &Path) -> object_store::Result<()> {
+        self.inner.copy(from, to).await
+    }
+
+    async fn copy_if_not_exists(&self, from: &Path, to: &Path) -> object_store::Result<()> {
+        self.inner.copy_if_not_exists(from, to).await
+    }
+}
+
+fn flaky_world() -> (Arc<Flaky>, impl Fn() -> SealedStore) {
+    crate::container::tests::rt();
+    let (bucket, counter) = (Arc::new(Flaky::default()), Arc::new(InMemory::new()));
+    let made = bucket.clone();
+    (bucket, move || SealedStore::new(made.clone(), made.clone(), counter.clone(), Path::from("homes/test"), root_of("fleet/"), MasterKey::new(KEY)))
+}
+
+#[tokio::test]
+async fn a_delete_whose_bucket_delete_fails_leaves_nothing_to_come_back() {
+    let (bucket, store) = flaky_world();
+    let store = store();
+    store.put(&p("x"), "old".into()).await.unwrap();
+    bucket.deletes.store(1, Ordering::SeqCst);
+    if store.delete(&p("x")).await.is_err() {
+        // Not deleted: still there, whole, and a retry deletes it.
+        assert_eq!(read(&store, "x").await.unwrap(), "old");
+        store.delete(&p("x")).await.unwrap();
+    }
+    // Deleted: gone, and a create of the name makes it new.
+    assert!(matches!(read(&store, "x").await, Err(Error::NotFound { .. })));
+    store.put_opts(&p("x"), "new".into(), PutMode::Create.into()).await.unwrap();
+    assert_eq!(read(&store, "x").await.unwrap(), "new");
+}
+
+#[tokio::test]
+async fn a_retried_delete_is_ok_only_once_committed() {
+    let (bucket, store) = flaky_world();
+    let first = store();
+    first.put(&p("x"), "kept?".into()).await.unwrap();
+    // The next commit's journal record fails after it (deferred), and again
+    // as the delete's commit writes it first: that commit fails.
+    bucket.journals.store(2, Ordering::SeqCst);
+    first.put(&p("y"), "beside it".into()).await.unwrap();
+    assert!(first.delete(&p("x")).await.is_err());
+    // The retry answers Ok only once the delete is the counter's.
+    first.delete(&p("x")).await.unwrap();
+    let restarted = store();
+    assert!(matches!(read(&restarted, "x").await, Err(Error::NotFound { .. })));
+    assert_eq!(read(&restarted, "y").await.unwrap(), "beside it");
+}

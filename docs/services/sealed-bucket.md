@@ -67,10 +67,13 @@ already has a file can tell whether a fragment stores it.
 - **Two writers.** Every object write is conditional on the version the
   index holds, and every commit on the counter's last ETag. A second
   process loses one of the two, and then refuses every further call,
-  reads included, since its index is stale. A delete is its commit before
-  the bucket's delete, so a stale process's delete removes nothing, and a
-  name a process's index does not hold is left alone: no process removes
-  what another wrote.
+  reads included, since its index is stale. A delete removes only the
+  version its process's index names, and a name that index does not hold
+  is left alone; another version is settled as a read settles it, where a
+  stale process is fenced, so it removes nothing another wrote. A losing
+  process's write that reached the bucket before its commit was refused
+  opens under the key, as the home's own write cut short does, and is
+  adopted when read: the store cannot tell the two apart.
 - **Each backend's token.** A conditional update names the version it
   expects by the token its backend fences with, the ETag on S3 and Azure,
   the generation on GCS, and the index holds both, so the same updates
@@ -80,23 +83,19 @@ already has a file can tell whether a fragment stores it.
 
 A home must never be left unable to start by its own crash, its own stop or
 its own write cut short. An object's write is its PUT to the bucket, then
-its commit (the index's entry, the counter); a delete is the reverse order,
-its commit and then the bucket's DELETE. A stop or a kill between the two
-leaves the bucket holding a version the index never named, or one it no
-longer names. The next read of that name finds the bucket's version and
-checks it: a sealed object whose header's salt and whose first and last
-chunks open under the home's key for that name is the home's own, and it
-is adopted, committed and logged (`sealed_bucket_adopted_version`). Its
+its commit (the index's entry, the counter); a delete is in the same order,
+the bucket's DELETE of the version the index names, then its commit. A stop
+or a kill between the two leaves the bucket holding a version the index
+never named, or none where the index still names one. The next read of that name finds the bucket's
+version and checks it: a sealed object whose header's salt and whose first
+and last chunks open under the home's key for that name is the home's own,
+and it is adopted, committed and logged (`sealed_bucket_adopted_version`);
+a missing one is the delete, likewise (`sealed_bucket_adopted_delete`). Its
 attributes went with its commit, so the last ones the index held stand. A
-write that finds such a version in its way adopts it, then writes. A delete
-cut short leaves an object nothing reads (reads and listings are the
-index's), which the name's next write adopts and writes over; a delete
-whose bucket DELETE fails says so (`sealed_bucket_delete_left`). A version
-that does not open under the key is refused, as before: only the key's
-holder writes a version that opens. An object the index names that the
-bucket no longer holds (deleted outside celld) is taken as deleted and
-logged (`sealed_bucket_adopted_delete`). `celld seal-bucket check` reads
-every object, so it adopts them too, and counts them.
+write or a delete that finds such a version in its way adopts it first. A
+version that does not open under the key is refused, as before: only the
+key's holder writes a version that opens. `celld seal-bucket check` reads
+every object the index names, so it adopts them too, and counts them.
 
 A commit's leader runs on a task of its own, and a commit's journal record
 stays due until the bucket has it, so no caller that goes away leaves a
@@ -118,11 +117,11 @@ plain one does, and a change to them is a change here.
 - **An entry is removed after its alarm has run,** by background cleanup.
   So an entry well past its minute was delivered, or is about to be
   retired; it is not due.
-- **A lister sees the bucket's names, not the index's, and they are the
-  index's or more, never fewer:** a write puts its object before its
-  commit, and a delete commits before it deletes. A lister may see an
-  entry not yet committed, or one already gone (a stop between the two),
-  and wake a node for nothing. It never misses one.
+- **A lister sees the bucket's names, not the index's.** A write puts its
+  object before its commit, and a delete removes its object before its
+  commit. So a lister may see an entry not yet committed (a stop between
+  the two) and wake a node for nothing, and an entry it no longer sees is
+  one being deleted. It never misses one the fleet still needs.
 
 A host that puts its node to sleep reads these to wake it in time (a
 confidential home's front door, which lists `wake/entries/` with a role of
@@ -192,3 +191,8 @@ only once the node has served from the sealed form.
   object, and the next read refuses it rather than serving it.
 - **Availability.** Whoever holds the bucket can delete objects. The node
   then refuses to serve; it does not serve something else.
+- **A delete's last moment.** A delete checks the bucket holds the version
+  its index names, then deletes by name: S3 has no conditional delete
+  here. A second process that writes that name in between (milliseconds)
+  loses its write. celld's ownership leases keep two nodes off one cell;
+  the counter is the second line, not this.

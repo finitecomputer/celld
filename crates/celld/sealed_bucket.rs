@@ -677,11 +677,11 @@ impl Core {
 
     /// The bucket's version of `name` when the index names another (`stale`),
     /// or none: the home's own write cut short between its object's PUT and
-    /// its commit (a stop past its bound, a kill), or a delete cut short
-    /// between its commit and the bucket's DELETE (`remove`), which no start
+    /// its commit (a stop past its bound, a kill), or its delete cut short
+    /// between the bucket's DELETE and its commit (`remove`), which no start
     /// must refuse. A version that opens under this home's key (`authentic`)
-    /// becomes the index's, and a missing one (deleted outside this store)
-    /// is a delete; either is committed and logged loudly. A version that does not
+    /// becomes the index's, and a missing one is the delete; either is
+    /// committed and logged loudly. A version that does not
     /// open is no write of this home's: refused, as before. An older version
     /// of the home's own put back is believed the same way: strict
     /// anti-rollback is a team question (FIN-622).
@@ -697,7 +697,7 @@ impl Core {
         let (change, adopted) = match meta {
             None => {
                 let Some(stale) = stale else { return Ok(None) };
-                tracing::warn!(event = "sealed_bucket_adopted_delete", name, size = stale.size, "the bucket no longer holds an object the index named (deleted outside this store): committed as a delete");
+                tracing::warn!(event = "sealed_bucket_adopted_delete", name, size = stale.size, "the bucket no longer holds an object the index named: this home's own delete cut short, committed");
                 (Change::Delete { name: name.to_string() }, None)
             }
             Some(meta) => {
@@ -967,15 +967,16 @@ impl Core {
         Err(sealed_error(SealError::Refused(format!("{name} kept changing under {READ_TRIES} reads"))))
     }
 
-    /// Deletes `name`: its commit first, then the bucket's object. A process
-    /// whose commit the counter refuses (a stale one, fenced) deletes
-    /// nothing, and a name this process's index does not hold is no object
-    /// of its: it is left alone, so no process removes what another wrote.
-    /// A stop between the two leaves the object in the bucket, which nothing
-    /// reads (every read and list is the index's) and the name's next write
-    /// adopts and writes over: the bucket's names are the index's or more,
-    /// never fewer (docs/services/sealed-bucket.md, "Names a lister may
-    /// read").
+    /// Deletes `name`: the bucket's object, only when it is the version this
+    /// process's index names, then the commit. Another version, or none, is
+    /// settled first as a read settles it (`adopt`): the home's own write cut
+    /// short is adopted, and a stale process, whose commit the counter
+    /// refuses, is fenced there and deletes nothing. A name the index does
+    /// not hold is no object of this process's and is left alone; a delete
+    /// of it still queued (its commit failed) is driven to the counter first,
+    /// so an answer of Ok is a committed delete. A delete cut short between
+    /// the two leaves the index naming an object the bucket no longer holds,
+    /// which its next read adopts as the delete.
     async fn remove(&self, location: &Path) -> object_store::Result<()> {
         if self.own(location) {
             return Err(sealed_error(SealError::Refused(format!("{location} is the sealed bucket's own name"))));
@@ -984,14 +985,18 @@ impl Core {
         let name = location.to_string();
         let _lock = self.name_lock(live, &name).await;
         let Some(prev) = live.entries.lock().expect("index").get(&name).cloned() else {
-            return Ok(());
+            let queued = live.next_ticket.load(Ordering::SeqCst);
+            return self.commit(live, queued).await;
         };
-        let ticket = self.stage(live, Change::Delete { name }, Some(prev));
-        self.commit(live, ticket).await?;
-        if let Err(error) = self.inner.delete(location).await {
-            tracing::warn!(event = "sealed_bucket_delete_left", name = %location, error = %error, "the delete is committed; the bucket keeps the object until the name's next write");
-        }
-        Ok(())
+        let held = match self.inner.head(location).await {
+            Ok(meta) if same_version(&prev, &meta) => Some(prev),
+            Ok(_) | Err(Error::NotFound { .. }) => self.adopt(live, location, Some(&prev)).await?,
+            Err(error) => return Err(error),
+        };
+        let Some(held) = held else { return Ok(()) };
+        self.inner.delete(location).await?;
+        let ticket = self.stage(live, Change::Delete { name }, Some(held));
+        self.commit(live, ticket).await
     }
 
     /// The index's objects under `prefix` (a key prefix, not a path's).
