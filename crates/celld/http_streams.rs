@@ -140,6 +140,52 @@ enum HttpStreamSourceSlot {
     },
 }
 
+/// The request a response stream was handed to.
+///
+/// A stream's id is a process-wide sequence number, so the id alone names
+/// no owner. workerd's stream belongs to the request that received it, and
+/// only that request may hand it on as a subrequest's body. A response
+/// stream (R2's, `fetch`'s, an object's answer) is owned by no request
+/// until then, so its entry names the request it was handed to instead,
+/// and only that request can claim it ([`HttpStreamService::claim_handed`]).
+/// Holders are never reused, so a holder whose request has retired names
+/// no one, and its stream expires unclaimed as before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StreamHolder(u64);
+
+static NEXT_STREAM_HOLDER: AtomicU64 = AtomicU64::new(1);
+
+impl StreamHolder {
+    pub(crate) fn allocate() -> Self {
+        let holder = NEXT_STREAM_HOLDER
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current.checked_add(1)
+            })
+            .unwrap_or_else(|_| panic!("the process exhausted its stream holders"));
+        assert!(holder > 0, "a stream holder is never zero");
+        Self(holder)
+    }
+}
+
+/// Why a request could not hand a response stream on as a body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HandedStreamRefusal {
+    /// The stream was handed to another request, or one already owns it.
+    NotHeld,
+    /// The stream is no longer registered: read to its end, cancelled,
+    /// already passed on and taken, or expired.
+    Gone,
+}
+
+impl HandedStreamRefusal {
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::NotHeld => "the body stream is not owned",
+            Self::Gone => "the body stream is gone (read, cancelled or expired)",
+        }
+    }
+}
+
 pub(crate) struct HttpStreamEntry {
     generation: u64,
     deadline_ms: u64,
@@ -148,6 +194,10 @@ pub(crate) struct HttpStreamEntry {
     /// Request contexts that can still read this source. A dispatch guard can
     /// reclaim the entry only while this is zero.
     owners: usize,
+    /// The request this response stream was handed to, until it claims the
+    /// stream to pass it on. `None` for a request body (its request owns it
+    /// through `owners`) and once claimed, so a stream is passed on once.
+    holder: Option<StreamHolder>,
     active_writes: usize,
     active_closes: usize,
     closing: bool,
@@ -166,6 +216,7 @@ impl HttpStreamEntry {
             source: HttpStreamSourceSlot::Available(source),
             termination: Arc::new(HttpStreamTermination::new()),
             owners: 0,
+            holder: None,
             active_writes: 0,
             active_closes: 0,
             closing: false,
@@ -601,7 +652,20 @@ impl HttpStreamService {
     #[must_use = "a rejected HTTP stream must not publish an ID"]
     pub(crate) fn register_source(self: &Arc<Self>, source: HttpStreamSource) -> Option<u64> {
         let stream_id = NEXT_HTTP_STREAM_ID.fetch_add(1, Ordering::Relaxed);
-        self.register(stream_id, source, None).then_some(stream_id)
+        self.register_held(stream_id, source, None, None).then_some(stream_id)
+    }
+
+    /// Register a response stream handed to `holder`'s request, which alone
+    /// may pass it on as a subrequest's body.
+    #[must_use = "a rejected HTTP stream must not publish an ID"]
+    pub(crate) fn register_handed(
+        self: &Arc<Self>,
+        source: HttpStreamSource,
+        holder: StreamHolder,
+    ) -> Option<u64> {
+        let stream_id = NEXT_HTTP_STREAM_ID.fetch_add(1, Ordering::Relaxed);
+        self.register_held(stream_id, source, None, Some(holder))
+            .then_some(stream_id)
     }
 
     #[must_use = "a rejected response stream must not publish an ID"]
@@ -625,6 +689,16 @@ impl HttpStreamService {
         source: HttpStreamSource,
         writer: Option<ResponseStreamWriter>,
     ) -> bool {
+        self.register_held(stream_id, source, writer, None)
+    }
+
+    fn register_held(
+        self: &Arc<Self>,
+        stream_id: u64,
+        source: HttpStreamSource,
+        writer: Option<ResponseStreamWriter>,
+        holder: Option<StreamHolder>,
+    ) -> bool {
         let mut candidate_source = Some(source);
         let mut candidate_writer = writer;
         let mut drain = HttpStreamDrain::default();
@@ -645,10 +719,10 @@ impl HttpStreamService {
                 );
                 let generation = Self::next_sequence(&mut state.next_generation);
                 let deadline_ms = now_ms.saturating_add(http_stream_idle_timeout_ms());
-                state.sources.insert(
-                    stream_id,
-                    HttpStreamEntry::new(generation, deadline_ms, candidate_source.take().unwrap()),
-                );
+                let mut entry =
+                    HttpStreamEntry::new(generation, deadline_ms, candidate_source.take().unwrap());
+                entry.holder = holder;
+                state.sources.insert(stream_id, entry);
                 if let Some(writer) = candidate_writer.take() {
                     state.response_writers.insert(stream_id, writer);
                 }
@@ -725,6 +799,73 @@ impl HttpStreamService {
             generation,
             armed: true,
         })
+    }
+
+    /// Claim a response stream for `holder`'s request to pass on, as
+    /// [`Self::claim`] claims a request's own body. Only the request the
+    /// stream was handed to may, and only once: the claim clears the holder,
+    /// and from then on the stream is owned as a request body is. A stream
+    /// left unclaimed keeps the unowned lifecycle (it expires when idle).
+    pub(crate) fn claim_handed(
+        self: &Arc<Self>,
+        stream_id: u64,
+        holder: StreamHolder,
+    ) -> Result<HttpStreamClaim, HandedStreamRefusal> {
+        let mut drain = HttpStreamDrain::default();
+        let mut claimed = Err(HandedStreamRefusal::Gone);
+        {
+            let mut state = self.state.lock().unwrap();
+            let now_ms = if state.closed {
+                None
+            } else {
+                self.registration_clock(&mut state, &mut drain)
+                    .map(|(_, now_ms)| now_ms)
+            };
+            if let Some(now_ms) = now_ms {
+                let due = state
+                    .sources
+                    .get(&stream_id)
+                    .is_some_and(|entry| entry.is_due(now_ms));
+                if due {
+                    Self::remove_locked(
+                        &mut state,
+                        stream_id,
+                        HttpStreamTerminationReason::Expired,
+                        &mut drain,
+                    );
+                } else if let Some(entry) = state.sources.get_mut(&stream_id) {
+                    // Held means handed to this request and owned by none: a
+                    // request body, or a stream already passed on, has owners
+                    // and no holder.
+                    let held = entry.holder == Some(holder) && entry.owners == 0;
+                    if held {
+                        entry.holder = None;
+                        entry.owners = 1;
+                        claimed = Ok(entry.generation);
+                    } else {
+                        claimed = Err(HandedStreamRefusal::NotHeld);
+                    }
+                }
+            }
+        }
+        if !drain.sources.is_empty() || !drain.response_writers.is_empty() {
+            self.sweeper_notify.notify_one();
+        }
+        drain.dispose_propagating();
+        let generation = claimed?;
+        Ok(HttpStreamClaim {
+            service: self.clone(),
+            stream_id,
+            generation,
+            armed: true,
+        })
+    }
+
+    /// The request a stream was handed to, while it is unclaimed: a tee's
+    /// branches are handed to the same request as their source.
+    pub(crate) fn holder_of(&self, stream_id: u64) -> Option<StreamHolder> {
+        let state = self.state.lock().unwrap();
+        state.sources.get(&stream_id).and_then(|entry| entry.holder)
     }
 
     fn release_claim(&self, stream_id: u64, generation: u64) {
@@ -1765,6 +1906,7 @@ pub(crate) fn encode_http_response(
     mut response: HttpResponse,
     ws_receiver: Option<&std::sync::Weak<crate::js::IoContext>>,
     stream_service: &Arc<HttpStreamService>,
+    holder: StreamHolder,
 ) -> Result<String, String> {
     let mut obj = serde_json::json!({
         "status": response.status,
@@ -1785,7 +1927,9 @@ pub(crate) fn encode_http_response(
         obj["wsTarget"] = serde_json::json!(target);
     }
     if let Some(stream) = response.stream.take() {
-        let Some(stream_id) = stream_service.register_source(HttpStreamSource::Stream(stream))
+        // Handed to the request that asked, which may pass it on as a body.
+        let Some(stream_id) =
+            stream_service.register_handed(HttpStreamSource::Stream(stream), holder)
         else {
             return Err(HTTP_STREAM_REGISTRATION_CLOSED.into());
         };
@@ -2078,16 +2222,23 @@ async fn both_http_tee_receivers_closed(
     tx2.closed().await;
 }
 
+/// `holder` is the request the teed stream was handed to, if any: each
+/// branch is handed to it in turn, so a tee keeps who may pass it on.
 pub(crate) fn prepare_http_stream_tee(
     service: &Arc<HttpStreamService>,
     mut source: HttpTransferredStream,
+    holder: Option<StreamHolder>,
 ) -> Result<((u64, u64), HttpTeePump), &'static str> {
     let (tx1, rx1) = tokio::sync::mpsc::channel(HTTP_TEE_BRANCH_CAPACITY);
     let (tx2, rx2) = tokio::sync::mpsc::channel(HTTP_TEE_BRANCH_CAPACITY);
-    let Some(id1) = service.register_source(HttpStreamSource::Receiver(rx1)) else {
+    let register = |receiver| match holder {
+        Some(holder) => service.register_handed(HttpStreamSource::Receiver(receiver), holder),
+        None => service.register_source(HttpStreamSource::Receiver(receiver)),
+    };
+    let Some(id1) = register(rx1) else {
         return Err(HTTP_STREAM_REGISTRATION_CLOSED);
     };
-    let Some(id2) = service.register_source(HttpStreamSource::Receiver(rx2)) else {
+    let Some(id2) = register(rx2) else {
         service.cancel_source(id1);
         return Err(HTTP_STREAM_REGISTRATION_CLOSED);
     };

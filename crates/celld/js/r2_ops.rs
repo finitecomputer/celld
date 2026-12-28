@@ -92,6 +92,8 @@ pub(super) fn op_r2_get(
     let request = serde_json::from_str::<GetRequest>(&args.get(2).to_rust_string_lossy(scope))
         .map_err(|error| format!("invalid R2 get options: {error}"));
     let stream_service = http_stream_service();
+    // The response stream this op answers with is handed to this request.
+    let stream_holder = super::event_context(scope).stream_holder();
     let id = asyncrt::enqueue(async move {
         let request = request?;
         let range = request
@@ -109,7 +111,7 @@ pub(super) fn op_r2_get(
             .to_string(),
             BlobRead::Hit(blob) => {
                 let stream_id = stream_service
-                    .register_source(HttpStreamSource::Stream(blob.body))
+                    .register_handed(HttpStreamSource::Stream(blob.body), stream_holder)
                     .ok_or_else(|| format!("R2 get: {HTTP_STREAM_REGISTRATION_CLOSED}"))?;
                 serde_json::json!({
                     "state": "hit",
