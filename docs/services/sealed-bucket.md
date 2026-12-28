@@ -19,7 +19,7 @@ an ordinary host, whoever reads the node's memory reads the key.
 | An object's attributes (content type, R2 custom metadata) | readable | in the sealed index, not on the object |
 | The deployment, ownership records, the peer secret | readable | sealed like everything else |
 | Object names, sizes and write times | visible | **still visible** |
-| An object's write or delete cut short (a stop past its bound, a kill) | n/a | adopted at its next read, logged |
+| An object's write or delete cut short (a stop past its bound, a kill) | n/a | adopted at the name's next read or write, logged |
 | An older object of the home's own put back | believed | believed, logged (anti-rollback: a team question, FIN-622) |
 | A commit hidden, or the bucket rolled back whole | believed | refused |
 | A second node writing the same bucket | can win | fenced; it writes nothing more |
@@ -67,28 +67,66 @@ already has a file can tell whether a fragment stores it.
 - **Two writers.** Every object write is conditional on the version the
   index holds, and every commit on the counter's last ETag. A second
   process loses one of the two, and then refuses every further call,
-  reads included, since its index is stale.
+  reads included, since its index is stale. A delete is its commit before
+  the bucket's delete, so a stale process's delete removes nothing, and a
+  name a process's index does not hold is left alone: no process removes
+  what another wrote.
+- **Each backend's token.** A conditional update names the version it
+  expects by the token its backend fences with, the ETag on S3 and Azure,
+  the generation on GCS, and the index holds both, so the same updates
+  hold on each.
 
 ## A home's own interrupted work
 
 A home must never be left unable to start by its own crash, its own stop or
 its own write cut short. An object's write is its PUT to the bucket, then
-its commit (the index's entry, the counter); a delete is the reverse order.
-A stop or a kill between the two leaves the bucket holding a version the
-index never named, or none. The next read of that name finds the bucket's
-version and checks it: a sealed object whose header's salt and whose first
-and last chunks open under the home's key for that name is the home's own,
-and it is adopted, committed and logged (`sealed_bucket_adopted_version`);
-a missing one is the delete, likewise (`sealed_bucket_adopted_delete`). Its
+its commit (the index's entry, the counter); a delete is the reverse order,
+its commit and then the bucket's DELETE. A stop or a kill between the two
+leaves the bucket holding a version the index never named, or one it no
+longer names. The next read of that name finds the bucket's version and
+checks it: a sealed object whose header's salt and whose first and last
+chunks open under the home's key for that name is the home's own, and it
+is adopted, committed and logged (`sealed_bucket_adopted_version`). Its
 attributes went with its commit, so the last ones the index held stand. A
-write that finds such a version in its way adopts it, then writes. A version
+write that finds such a version in its way adopts it, then writes. A delete
+cut short leaves an object nothing reads (reads and listings are the
+index's), which the name's next write adopts and writes over; a delete
+whose bucket DELETE fails says so (`sealed_bucket_delete_left`). A version
 that does not open under the key is refused, as before: only the key's
-holder writes a version that opens. `celld seal-bucket check` reads every
-object, so it adopts them too, and counts them.
+holder writes a version that opens. An object the index names that the
+bucket no longer holds (deleted outside celld) is taken as deleted and
+logged (`sealed_bucket_adopted_delete`). `celld seal-bucket check` reads
+every object, so it adopts them too, and counts them.
 
 A commit's leader runs on a task of its own, and a commit's journal record
 stays due until the bucket has it, so no caller that goes away leaves a
 hole in the journal.
+
+## Names a lister may read
+
+Object names stay celld's own, in the clear, so a program allowed only to
+list the bucket's prefix can tell, without the key, when the fleet next
+needs a node. This is a contract: a sealed bucket keeps these names as a
+plain one does, and a change to them is a change here.
+
+- **An alarm's wake entry** is an object under
+  `wake/entries/<minute>/<cell>/<id>`, under the fleet's prefix. `<minute>`
+  is the minute its alarm is due, `YYYY-MM-DDTHH:MM` in UTC
+  (`celld_logic::wake::entry_key`). Each alarm a cell out of memory waits
+  on has one. `wake/entries/1970-01-01T00:00/` holds celld's own inventory
+  hints, never an alarm.
+- **An entry is removed after its alarm has run,** by background cleanup.
+  So an entry well past its minute was delivered, or is about to be
+  retired; it is not due.
+- **A lister sees the bucket's names, not the index's, and they are the
+  index's or more, never fewer:** a write puts its object before its
+  commit, and a delete commits before it deletes. A lister may see an
+  entry not yet committed, or one already gone (a stop between the two),
+  and wake a node for nothing. It never misses one.
+
+A host that puts its node to sleep reads these to wake it in time (a
+confidential home's front door, which lists `wake/entries/` with a role of
+its own).
 
 ## Configuration
 

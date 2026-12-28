@@ -193,21 +193,27 @@ pub(crate) fn wrap(
     if let Some(sealed) = registry.get_or_insert_with(HashMap::new).get(&id) {
         return Ok(Some(sealed.clone()));
     }
-    let counter = crate::bucket::Bucket::open_unsealed(
-        &config.counter.bucket,
-        config.counter.endpoint.as_deref(),
-        &config.counter.region,
-        Some(crate::bucket::StaticCredentials {
-            access_key_id: config.counter.access_key_id.clone(),
-            secret_access_key: config.counter.secret_access_key.clone(),
-            session_token: None,
-        }),
-        Some("sealed-counter"),
-    )?;
+    let counter = open_counter(&config.counter)?;
     let counter_path = counter.path_of(&config.counter.name);
     let sealed = SealedStore::new(store, cas_store, counter.cas_store(), counter_path, root_of(prefix), config.key);
     registry.get_or_insert_with(HashMap::new).insert(id, sealed.clone());
     Ok(Some(sealed))
+}
+
+/// The counter's bucket, from its configuration alone: nothing of the
+/// fleet's environment reaches it (`Bucket::open_counter`).
+fn open_counter(counter: &CounterConfig) -> anyhow::Result<crate::bucket::Bucket> {
+    crate::bucket::Bucket::open_counter(
+        &counter.bucket,
+        counter.endpoint.as_deref(),
+        &counter.region,
+        crate::bucket::StaticCredentials {
+            access_key_id: counter.access_key_id.clone(),
+            secret_access_key: counter.secret_access_key.clone(),
+            session_token: None,
+        },
+        Some("sealed-counter"),
+    )
 }
 
 /// The sealed store this process opened for `bucket` (its name) and
@@ -261,6 +267,25 @@ struct StoredAttribute {
     #[serde(default)]
     name: Option<String>,
     value: String,
+}
+
+/// Whether `entry` is the version a conditional update names, by each token
+/// it names: the ETag on S3 and Azure, the generation on GCS (celld's
+/// `StorageBackend::update`). An update naming neither names nothing.
+fn names(entry: Option<&Entry>, version: &UpdateVersion) -> bool {
+    let Some(entry) = entry else { return false };
+    let etag = version.e_tag.as_ref().is_none_or(|t| entry.etag.as_ref() == Some(t));
+    let generation = version.version.as_ref().is_none_or(|v| entry.version.as_ref() == Some(v));
+    (version.e_tag.is_some() || version.version.is_some()) && etag && generation
+}
+
+/// Whether the bucket's `meta` is the version `entry` names: every token
+/// the bucket gives (an ETag, a generation or version id) is the entry's,
+/// and it gives one.
+fn same_version(entry: &Entry, meta: &ObjectMeta) -> bool {
+    let etag = meta.e_tag.as_ref().is_none_or(|t| entry.etag.as_ref() == Some(t));
+    let version = meta.version.as_ref().is_none_or(|v| entry.version.as_ref() == Some(v));
+    (meta.e_tag.is_some() || meta.version.is_some()) && etag && version
 }
 
 fn encode_attributes(attributes: &Attributes) -> object_store::Result<Vec<StoredAttribute>> {
@@ -581,7 +606,7 @@ impl Core {
         let prev = live.entries.lock().expect("index").get(&name).cloned();
         match (&mode, &prev) {
             (PutMode::Create, Some(_)) => return Err(Error::AlreadyExists { path: name, source: "the object already exists".into() }),
-            (PutMode::Update(version), current) if current.as_ref().and_then(|c| c.etag.as_deref()) != version.e_tag.as_deref() || current.is_none() => {
+            (PutMode::Update(version), current) if !names(current.as_ref(), version) => {
                 return Err(Error::Precondition { path: name, source: "the ETag does not match".into() })
             }
             _ => {}
@@ -612,7 +637,7 @@ impl Core {
                     prev = self.adopt(live, location, prev.as_ref()).await?;
                     match (&mode, &prev) {
                         (PutMode::Create, Some(_)) => return Err(Error::AlreadyExists { path: name, source: "the object already exists".into() }),
-                        (PutMode::Update(version), current) if current.as_ref().and_then(|c| c.etag.as_deref()) != version.e_tag.as_deref() || current.is_none() => {
+                        (PutMode::Update(version), current) if !names(current.as_ref(), version) => {
                             return Err(Error::Precondition { path: name, source: "the ETag does not match".into() })
                         }
                         _ => {}
@@ -652,10 +677,11 @@ impl Core {
 
     /// The bucket's version of `name` when the index names another (`stale`),
     /// or none: the home's own write cut short between its object's PUT and
-    /// its commit (a stop past its bound, a kill), or its delete cut short
-    /// likewise, which no start must refuse. A version that opens under this
-    /// home's key (`authentic`) becomes the index's, and a missing one is the
-    /// delete; either is committed and logged loudly. A version that does not
+    /// its commit (a stop past its bound, a kill), or a delete cut short
+    /// between its commit and the bucket's DELETE (`remove`), which no start
+    /// must refuse. A version that opens under this home's key (`authentic`)
+    /// becomes the index's, and a missing one (deleted outside this store)
+    /// is a delete; either is committed and logged loudly. A version that does not
     /// open is no write of this home's: refused, as before. An older version
     /// of the home's own put back is believed the same way: strict
     /// anti-rollback is a team question (FIN-622).
@@ -671,11 +697,11 @@ impl Core {
         let (change, adopted) = match meta {
             None => {
                 let Some(stale) = stale else { return Ok(None) };
-                tracing::warn!(event = "sealed_bucket_adopted_delete", name, size = stale.size, "the bucket no longer holds an object the index named: this home's own delete cut short, committed");
+                tracing::warn!(event = "sealed_bucket_adopted_delete", name, size = stale.size, "the bucket no longer holds an object the index named (deleted outside this store): committed as a delete");
                 (Change::Delete { name: name.to_string() }, None)
             }
             Some(meta) => {
-                if meta.e_tag.is_some() && stale.is_some_and(|s| s.etag == meta.e_tag) {
+                if stale.is_some_and(|s| same_version(s, &meta)) {
                     return Ok(stale.cloned());
                 }
                 let Some((salt, size)) = self.authentic(location, name, &meta).await? else {
@@ -941,6 +967,15 @@ impl Core {
         Err(sealed_error(SealError::Refused(format!("{name} kept changing under {READ_TRIES} reads"))))
     }
 
+    /// Deletes `name`: its commit first, then the bucket's object. A process
+    /// whose commit the counter refuses (a stale one, fenced) deletes
+    /// nothing, and a name this process's index does not hold is no object
+    /// of its: it is left alone, so no process removes what another wrote.
+    /// A stop between the two leaves the object in the bucket, which nothing
+    /// reads (every read and list is the index's) and the name's next write
+    /// adopts and writes over: the bucket's names are the index's or more,
+    /// never fewer (docs/services/sealed-bucket.md, "Names a lister may
+    /// read").
     async fn remove(&self, location: &Path) -> object_store::Result<()> {
         if self.own(location) {
             return Err(sealed_error(SealError::Refused(format!("{location} is the sealed bucket's own name"))));
@@ -948,11 +983,13 @@ impl Core {
         let live = self.live().await?;
         let name = location.to_string();
         let _lock = self.name_lock(live, &name).await;
-        let prev = live.entries.lock().expect("index").get(&name).cloned();
-        self.inner.delete(location).await?;
-        if prev.is_some() {
-            let ticket = self.stage(live, Change::Delete { name }, prev);
-            self.commit(live, ticket).await?;
+        let Some(prev) = live.entries.lock().expect("index").get(&name).cloned() else {
+            return Ok(());
+        };
+        let ticket = self.stage(live, Change::Delete { name }, Some(prev));
+        self.commit(live, ticket).await?;
+        if let Err(error) = self.inner.delete(location).await {
+            tracing::warn!(event = "sealed_bucket_delete_left", name = %location, error = %error, "the delete is committed; the bucket keeps the object until the name's next write");
         }
         Ok(())
     }

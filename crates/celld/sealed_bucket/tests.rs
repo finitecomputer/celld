@@ -490,3 +490,212 @@ async fn an_escaped_name_cut_short_is_adopted_as_itself() {
     let got = world.store().get(&location).await.unwrap().bytes().await.unwrap();
     assert_eq!(got, "v2");
 }
+
+#[tokio::test]
+async fn a_stale_process_removes_nothing_another_wrote() {
+    let world = World::new();
+    let stale = world.store();
+    stale.put(&p("known"), "stale's".into()).await.unwrap();
+    // The live process starts after the stale one's last commit, and writes
+    // past it: an object the stale one never saw, and one it did.
+    let live = world.store();
+    live.put(&p("known"), "live's".into()).await.unwrap();
+    live.put(&p("new"), "live's new".into()).await.unwrap();
+    // A name the stale index does not hold is none of its: nothing goes.
+    stale.delete(&p("new")).await.unwrap();
+    assert_eq!(read(&live, "new").await.unwrap(), "live's new");
+    // One it holds goes through the counter first, which refuses it.
+    let refused = stale.delete(&p("known")).await.unwrap_err();
+    assert!(matches!(sealed(&refused), Some(SealError::Fenced(_))), "{refused}");
+    assert_eq!(read(&live, "known").await.unwrap(), "live's");
+    // A process's own delete still deletes, in the index and the bucket.
+    live.delete(&p("known")).await.unwrap();
+    assert!(matches!(read(&live, "known").await, Err(Error::NotFound { .. })));
+    assert!(matches!(world.bucket.head(&p("known")).await, Err(Error::NotFound { .. })));
+    assert!(matches!(read(&world.store(), "known").await, Err(Error::NotFound { .. })));
+}
+
+/// A bucket that fences as GCS does: each version has a generation, an
+/// update names the generation it expects and never an ETag, and an ETag
+/// of its own rides beside it (object_store's GCS client sends
+/// `x-goog-if-generation-match`). Over memory, whose ETag is the generation.
+#[derive(Debug)]
+struct Generations(InMemory);
+
+impl fmt::Display for Generations {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Generations")
+    }
+}
+
+fn etag_of(generation: &Option<String>) -> Option<String> {
+    generation.as_ref().map(|g| format!("\"md5-{g}\""))
+}
+
+fn as_gcs(meta: ObjectMeta) -> ObjectMeta {
+    ObjectMeta { e_tag: etag_of(&meta.e_tag), version: meta.e_tag, ..meta }
+}
+
+#[async_trait]
+impl ObjectStore for Generations {
+    async fn put_opts(&self, location: &Path, payload: PutPayload, mut options: PutOptions) -> object_store::Result<PutResult> {
+        if let PutMode::Update(version) = &options.mode {
+            let generation = version.version.clone().ok_or_else(|| Error::Generic { store: "generations", source: "an update names its generation".into() })?;
+            options.mode = PutMode::Update(UpdateVersion { e_tag: Some(generation), version: None });
+        }
+        let result = self.0.put_opts(location, payload, options).await?;
+        Ok(PutResult { e_tag: etag_of(&result.e_tag), version: result.e_tag })
+    }
+
+    async fn put_multipart_opts(&self, location: &Path, options: PutMultipartOptions) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.0.put_multipart_opts(location, options).await
+    }
+
+    async fn get_opts(&self, location: &Path, mut options: GetOptions) -> object_store::Result<GetResult> {
+        let by_etag = options.if_match.take().map(|e| e.trim_matches('"').trim_start_matches("md5-").to_string());
+        let by_generation = options.version.take();
+        if let (Some(a), Some(b)) = (&by_etag, &by_generation) {
+            if a != b {
+                return Err(Error::Precondition { path: location.to_string(), source: "another generation".into() });
+            }
+        }
+        options.if_match = by_generation.or(by_etag);
+        let mut result = self.0.get_opts(location, options).await?;
+        result.meta = as_gcs(result.meta);
+        Ok(result)
+    }
+
+    async fn delete(&self, location: &Path) -> object_store::Result<()> {
+        self.0.delete(location).await
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> futures_util::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.0.list(prefix).map_ok(as_gcs).boxed()
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        let listed = self.0.list_with_delimiter(prefix).await?;
+        Ok(ListResult { objects: listed.objects.into_iter().map(as_gcs).collect(), ..listed })
+    }
+
+    async fn copy(&self, from: &Path, to: &Path) -> object_store::Result<()> {
+        self.0.copy(from, to).await
+    }
+
+    async fn copy_if_not_exists(&self, from: &Path, to: &Path) -> object_store::Result<()> {
+        self.0.copy_if_not_exists(from, to).await
+    }
+}
+
+#[tokio::test]
+async fn updates_hold_by_a_generation_as_by_an_etag() {
+    use crate::bucket::StorageBackend;
+    crate::container::tests::rt();
+    let (bucket, counter) = (Arc::new(Generations(InMemory::new())), Arc::new(InMemory::new()));
+    let store = || SealedStore::new(bucket.clone(), bucket.clone(), counter.clone(), Path::from("homes/test"), root_of("fleet/"), MasterKey::new(KEY));
+    let first = store();
+    let one = first.put(&p("cas"), "one".into()).await.unwrap();
+    let token = StorageBackend::Gcs.token(one.e_tag, one.version).unwrap();
+    // celld's conditional update on GCS names the generation alone.
+    let update = |token: &str| PutOptions::from(PutMode::Update(StorageBackend::Gcs.update(token)));
+    let two = first.put_opts(&p("cas"), "two".into(), update(&token)).await.unwrap();
+    assert_eq!(read(&first, "cas").await.unwrap(), "two");
+    let held = StorageBackend::Gcs.token(two.e_tag, two.version).unwrap();
+    // The old generation names nothing now, and neither does no token.
+    assert!(matches!(first.put_opts(&p("cas"), "three".into(), update(&token)).await, Err(Error::Precondition { .. })));
+    let neither = PutOptions::from(PutMode::Update(UpdateVersion { e_tag: None, version: None }));
+    assert!(matches!(first.put_opts(&p("cas"), "three".into(), neither).await, Err(Error::Precondition { .. })));
+    // A read answers the token the write did, and a restart fences by it.
+    let meta = first.head(&p("cas")).await.unwrap();
+    assert_eq!(StorageBackend::Gcs.token(meta.e_tag, meta.version).unwrap(), held);
+    let restarted = store();
+    restarted.put_opts(&p("cas"), "four".into(), update(&held)).await.unwrap();
+    assert_eq!(read(&restarted, "cas").await.unwrap(), "four");
+}
+
+/// A fake HTTP server on loopback: each request's head, then `answer`.
+fn listener(answer: &'static str) -> (u16, Arc<Mutex<Vec<String>>>) {
+    use std::io::{Read as _, Write as _};
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let heads = Arc::new(Mutex::new(Vec::new()));
+    let seen = heads.clone();
+    std::thread::spawn(move || {
+        for stream in socket.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && head.len() < 64 * 1024 && stream.read(&mut byte).is_ok_and(|n| n == 1) {
+                head.push(byte[0]);
+            }
+            seen.lock().unwrap().push(String::from_utf8_lossy(&head).into_owned());
+            let _ = stream.write_all(answer.as_bytes());
+        }
+    });
+    (port, heads)
+}
+
+/// The counter's client is made from its configuration alone. A fleet's
+/// `AWS_ENDPOINT_URL` would send it to the fleet's provider, and the
+/// fleet's `AWS_SESSION_TOKEN` would sign it as the fleet's session: the
+/// counter exists so that no holder of the fleet bucket's credentials can
+/// roll both back. Run in a child process, so the fleet's variables reach
+/// no other test.
+#[test]
+fn the_counter_takes_nothing_from_the_environment() {
+    const CHILD: &str = "CELLD_TEST_COUNTER_CHILD";
+    if let Ok(endpoint) = std::env::var(CHILD) {
+        let counter = CounterConfig {
+            bucket: "s3://counter-bucket".into(),
+            name: "homes/test".into(),
+            region: "counter-region".into(),
+            endpoint: Some(endpoint).filter(|e| !e.is_empty()),
+            access_key_id: "COUNTERKEY".into(),
+            secret_access_key: "counter-secret".into(),
+        };
+        let bucket = open_counter(&counter).unwrap();
+        let path = bucket.path_of(&counter.name);
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let read = runtime.block_on(bucket.cas_store().get(&path)).map(|_| ());
+        println!("the counter's read: {read:?}");
+        return;
+    }
+    const NOT_FOUND: &str = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let (fleet, fleet_heads) = listener(NOT_FOUND);
+    let (counter, counter_heads) = listener(NOT_FOUND);
+    let (proxy, proxy_heads) = listener("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    let child = |endpoint: String| {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "sealed_bucket::tests::the_counter_takes_nothing_from_the_environment", "--nocapture", "--test-threads=1"])
+            .env_clear()
+            .env(CHILD, endpoint)
+            .env("AWS_ENDPOINT_URL", format!("http://127.0.0.1:{fleet}"))
+            .env("AWS_ACCESS_KEY_ID", "FLEETKEY")
+            .env("AWS_SECRET_ACCESS_KEY", "fleet-secret")
+            .env("AWS_SESSION_TOKEN", "fleet-session")
+            .env("AWS_DEFAULT_REGION", "fleet-region")
+            // AWS itself is https: this proxy sees where an omitted
+            // endpoint goes, and answers no tunnel.
+            .env("HTTPS_PROXY", format!("http://127.0.0.1:{proxy}"))
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(output.status.success() && out.contains("the counter's read"), "the child: {out}{}", String::from_utf8_lossy(&output.stderr));
+    };
+
+    // Its own endpoint, signed with its own key and nothing else.
+    child(format!("http://127.0.0.1:{counter}"));
+    let heads = counter_heads.lock().unwrap().clone();
+    assert!(!heads.is_empty(), "the counter's endpoint was asked nothing");
+    for head in &heads {
+        let lower = head.to_ascii_lowercase();
+        assert!(lower.contains("credential=counterkey/"), "signed with another key: {head}");
+        assert!(!lower.contains("x-amz-security-token"), "signed with the fleet's session: {head}");
+    }
+
+    // No endpoint is AWS's, for its own region: never the fleet's.
+    child(String::new());
+    let tunnels = proxy_heads.lock().unwrap().clone();
+    assert!(tunnels.first().is_some_and(|h| h.starts_with("CONNECT counter-bucket.s3.counter-region.amazonaws.com:443 ")), "{tunnels:?}");
+    assert!(fleet_heads.lock().unwrap().is_empty(), "the fleet's endpoint was asked: {:?}", fleet_heads.lock().unwrap());
+}
