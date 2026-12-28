@@ -474,6 +474,9 @@ pub enum Message {
     /// request shell has already stopped admission; this closes wake and
     /// service paths that do not pass through the HTTP gate.
     BeginPreserve,
+    /// The preserve drain has ended: refuse every further request, a Queue
+    /// broker's too, while the process seals its durability and exits.
+    EndPreserveDrain,
     /// The node adopted a new application generation. Resident cells on an
     /// older one move to it at a safe point, or by force after `max_age_ms`;
     /// cells of an eager class move at once.
@@ -2042,6 +2045,14 @@ pub struct Actor {
     timer_slots: TimerSlots<()>,
     started: bool,
     preserving: bool,
+    /// Set by `EndPreserveDrain`, after which a preserve refuses every request.
+    preserve_drain_ended: bool,
+}
+
+/// Whether `cell` is a Queue broker (`engine_api::queue_cell_scope`).
+fn is_queue_broker(cell: &str) -> bool {
+    cell.split_once(':')
+        .is_some_and(|(class, _)| class == crate::deploy::QUEUE_CLASS)
 }
 
 /// One handoff pipeline step whose dispatch-to-completion time is measured.
@@ -2617,6 +2628,7 @@ impl Actor {
             timer_slots: TimerSlots::default(),
             started: false,
             preserving: false,
+            preserve_drain_ended: false,
         })
     }
 
@@ -2668,9 +2680,10 @@ impl Actor {
             in_use_bytes: metrics.in_use_bytes,
             cgroup_working_set_bytes: metrics.cgroup_working_set_bytes,
             cgroup_current_bytes: metrics.cgroup_current_bytes,
-            // Containers run in sibling cgroups, so the sample above
-            // omits their memory; add what they reserve on this node.
-            container_reserved_bytes: crate::container::reserved_memory_bytes(),
+            // fork: the node's own memory alone. Its containers run in
+            // sibling cgroups and their engine admits them by its own
+            // budget, so they are no part of what the node sheds on
+            // (`celld_logic::pressure::Load`).
         };
         let now_mono_ms = crate::asyncrt::mono_ms();
         self.drive(Event::LoadSampled { load, now_mono_ms }, out);
@@ -2690,8 +2703,16 @@ impl Actor {
                 .into_iter()
                 .collect::<BTreeSet<_>>()
                 .len();
+            // fork: what the latch measured, and the lines it measured
+            // against, so the line says why on its own. `memory_bytes`
+            // is decided against `high_bytes`, `hard_bytes` against
+            // `rss_hard_bytes`: the node's own memory, no container's.
+            let ceilings = self.state.pressure_config();
+            let (memory_bytes, hard_bytes) = (load.memory_bytes(), load.hard_bytes());
             match reason {
                 Some(celld_logic::pressure::SHED_RSS_HARD) => tracing::warn!(
+                    hard_bytes,
+                    rss_hard_bytes = ceilings.rss_hard_bytes,
                     rss_bytes = load.rss_bytes,
                     in_use_bytes = load.in_use_bytes,
                     cgroup_working_set_bytes = load.cgroup_working_set_bytes,
@@ -2701,6 +2722,8 @@ impl Actor {
                 ),
                 Some(reason) => tracing::info!(
                     reason,
+                    memory_bytes,
+                    high_bytes = ceilings.high_bytes,
                     rss_bytes = load.rss_bytes,
                     in_use_bytes = load.in_use_bytes,
                     cgroup_working_set_bytes = load.cgroup_working_set_bytes,
@@ -2708,7 +2731,7 @@ impl Actor {
                     heaps,
                     "shedding"
                 ),
-                None => tracing::info!("no longer shedding"),
+                None => tracing::info!(memory_bytes, hard_bytes, "no longer shedding"),
             }
         }
         // Republish what peers rank this node by. The same numbers the
@@ -2771,9 +2794,31 @@ impl Actor {
                 self.preserving = true;
                 self.drive(Event::BeginPreserve, out);
             }
-            Message::Request { reply, .. } if self.preserving => {
+            // One exception while the drain runs: a Queue broker resident
+            // here. A send is how a fetch still answering hands work on (a
+            // charge, a job), and its producer rarely retries: refused, the
+            // message is gone. The broker takes it as before the drain and
+            // the preserved restart keeps it; a settlement from a batch
+            // still running lands the same way. It starts no work: the
+            // broker's dispatch alarm waits for the next process. A broker
+            // to activate, a handoff, and a request after the drain ended
+            // (`EndPreserveDrain`) are refused like every other cell's.
+            Message::Request {
+                cell,
+                capacity_handoff,
+                handoff_accept,
+                reply,
+                ..
+            } if self.preserving
+                && (self.preserve_drain_ended
+                    || capacity_handoff
+                    || handoff_accept.is_some()
+                    || !is_queue_broker(&cell)
+                    || !matches!(self.state.phase(&cell), Some(Phase::Resident { .. }))) =>
+            {
                 let _ = reply.send(Err(RequestError::NodeFenced));
             }
+            Message::EndPreserveDrain => self.preserve_drain_ended = true,
             Message::Request {
                 request,
                 cell,

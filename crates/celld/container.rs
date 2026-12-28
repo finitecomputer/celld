@@ -143,25 +143,6 @@ impl Instance {
     }
 }
 
-/// The memory a container of this instance type reserves on the node. A
-/// class that declares none gets the default type, as a start does. An
-/// unknown name is refused at deploy, so a running container always maps;
-/// this returns 0 for a name that somehow does not, which undercounts
-/// rather than blocks a sample.
-pub fn instance_memory_bytes(instance_type: Option<&str>) -> u64 {
-    instance_resources(instance_type.unwrap_or(DEFAULT_INSTANCE_TYPE))
-        .map(|(_, memory)| memory)
-        .unwrap_or(0)
-}
-
-/// The memory this node commits to its running containers, for the node's
-/// capacity accounting. Zero when no engine has connected. See
-/// `celld_logic::pressure::Load::container_reserved_bytes` for why the node
-/// counts the cap rather than the container's live usage.
-pub fn reserved_memory_bytes() -> u64 {
-    engine_if_ready().map_or(0, |engine| engine.reserved_memory_bytes())
-}
-
 /// This node's running containers per class, published in the node lease so
 /// peers can sum a class's instances across the fleet for `max_instances`.
 /// Empty when no engine has connected.
@@ -193,13 +174,6 @@ pub enum Release {
     /// Ownership leaves this node, or the cell is reset: destroy it.
     Destroy,
 }
-
-/// fork: how often the node asks an engine that reports memory in use, and
-/// how long a report counts. Past it a container counts its cap again, so
-/// an engine that stops answering cannot leave the node admitting on old
-/// numbers.
-const IN_USE_POLL: Duration = Duration::from_secs(2);
-const IN_USE_FRESH_MS: u64 = 10_000;
 
 /// The default inactivity window after an idle eviction when the object
 /// never set one. The `@cloudflare/containers` alarm wakes the object well
@@ -319,11 +293,6 @@ struct RunInfo {
     labels: BTreeMap<String, String>,
     from_snapshot: bool,
     started: bool,
-    /// The instance type's memory: the container's cap.
-    memory_bytes: u64,
-    /// fork: what the engine last reported the run holding that the machine
-    /// cannot take back, and when (`asyncrt::mono_ms`).
-    in_use: Option<(u64, u64)>,
 }
 
 #[derive(Default)]
@@ -464,24 +433,6 @@ impl CellContainer {
     /// immediately, so the run they both mean must exist before either
     /// effect runs, or the monitor would find the previous run's exit and
     /// report the new container dead on arrival.
-    /// fork: what the running container counts against the node at `now`
-    /// (`asyncrt::mono_ms`), `None` when it is not running.
-    fn counted_memory_bytes(&self, now: u64) -> Option<u64> {
-        let state = self.state.lock().unwrap();
-        state.running.then(|| {
-            let cap = match state.info.memory_bytes {
-                0 => instance_memory_bytes(self.spec.instance_type.as_deref()),
-                bytes => bytes,
-            };
-            let in_use = state
-                .info
-                .in_use
-                .filter(|(_, at)| now.saturating_sub(*at) <= IN_USE_FRESH_MS)
-                .map(|(bytes, _)| bytes);
-            celld_logic::pressure::container_counted_bytes(cap, in_use)
-        })
-    }
-
     pub fn begin_run(&self) -> u64 {
         let mut state = self.state.lock().unwrap();
         state.run += 1;
@@ -623,19 +574,6 @@ pub(crate) trait Backend: Send + Sync {
     /// backend's intercept socket), at the node's stop.
     fn close(&self) {}
 
-    /// fork: whether `memory_in_use` reports anything; the node polls it
-    /// only then.
-    fn reports_memory(&self) -> bool {
-        false
-    }
-
-    /// fork: what each running container holds that the machine cannot take
-    /// back, by container name. Empty for an engine that does not say
-    /// (Docker), whose containers then count their caps.
-    async fn memory_in_use(&self) -> anyhow::Result<Vec<(String, u64)>> {
-        Ok(Vec::new())
-    }
-
     /// fork: shows run `run`'s output as the container writes it, each line
     /// an event (`container_output`), as Cloudflare shows a container's
     /// logs. The answer, called once the run has ended and awaited before
@@ -698,6 +636,105 @@ const LEFTOVER_RETRY: Duration = Duration::from_secs(60);
 /// object saves and so attaches): a leftover still unclaimed then has no
 /// object that will want it (one deleted while the node was down).
 pub const LEFTOVER_GRACE: Duration = Duration::from_secs(45 * 60);
+
+/// fork: how a run whose wait broke takes its container back (`held_wait`).
+#[derive(Clone, Copy, Debug)]
+struct Reattach {
+    /// How often the engine is asked whether the container still runs; the
+    /// least time between two of the run's waits. A wait that held this
+    /// long before it broke begins a new spell of breaks.
+    every: Duration,
+    /// How long one spell of breaks may last, its engine not saying that
+    /// the container still runs (or its waits failing as soon as they are
+    /// asked), before the run ends with the wait's error.
+    max: Duration,
+    /// How long one ask may take: an engine that takes it and never
+    /// answers is asked again, the spell's bound still counting.
+    ask: Duration,
+}
+
+/// fork: a placer's restart takes seconds; one that fails and is mended by
+/// hand, minutes. Past this, a container nobody can reach counts as gone.
+const REATTACH: Reattach = Reattach { every: Duration::from_secs(1), max: Duration::from_secs(10 * 60), ask: Duration::from_secs(10) };
+
+/// fork: run `run`'s end, as its engine tells it. A wait that breaks is not
+/// that end: its connection was cut, as a restart of a placer in front of
+/// engines (or of an engine whose containers outlive it) cuts it, and the
+/// container may run on. So the engine is asked whether the container
+/// still runs, every `bounds.every`, and the wait is held again if it does,
+/// as celld's own restart takes a running container back (`attach`). The
+/// run ends with the wait's error once the engine says its container is
+/// gone, or once a spell of breaks has lasted `bounds.max`; and as
+/// destroyed once its object destroyed it meanwhile. The run is looked at
+/// again after each ask: a destroy or a new start of its name meanwhile
+/// ends it, so it never follows a later run. Before, a cut wait read as
+/// the run's end while its VM ran on, and its object's next start was
+/// refused (409, already running): the computer could not wake.
+async fn held_wait(backend: &dyn Backend, cell: &CellContainer, run: u64, bounds: Reattach) -> Result<RunExit, String> {
+    let (every_ms, max_ms) = (bounds.every.as_millis() as u64, bounds.max.as_millis() as u64);
+    let mut spell: Option<u64> = None;
+    // The run's end, once its object destroyed it or started its name
+    // again: never followed past it.
+    let over = |error: &str| {
+        let state = cell.state.lock().unwrap();
+        if state.destroyed == Some(run) {
+            return Some(Ok(RunExit { code: 137, destroyed: true }));
+        }
+        (state.run != run).then(|| Err(error.to_string()))
+    };
+    // Bounded per spell of breaks by `bounds.max` (each pass waits
+    // `bounds.every` at least). Spells end only while the engine says the
+    // container runs and a wait then holds: bounded by the run's life.
+    loop {
+        let began = asyncrt::mono_ms();
+        let error = match backend.wait(&cell.name).await {
+            Ok(exit) => return Ok(exit),
+            Err(error) => format!("{error:#}"),
+        };
+        let broke = asyncrt::mono_ms();
+        if broke.saturating_sub(began) >= every_ms {
+            spell = None;
+        }
+        if spell.is_none() {
+            tracing::warn!(
+                event = "container_wait_broke",
+                cell = %cell.scope,
+                run,
+                error = %error,
+                "the container's wait broke; asking its engine whether it still runs"
+            );
+        }
+        let since = *spell.get_or_insert(broke);
+        // Bounded by `bounds.max`, checked before each ask, and each ask by
+        // `bounds.ask`.
+        loop {
+            asyncrt::sleep(bounds.every).await;
+            if let Some(end) = over(&error) {
+                return end;
+            }
+            if asyncrt::mono_ms().saturating_sub(since) >= max_ms {
+                return Err(format!("{error} (its waits broke for {} s)", bounds.max.as_secs()));
+            }
+            let asked = asyncrt::timeout(bounds.ask, backend.running(&cell.name)).await;
+            if let Some(end) = over(&error) {
+                return end;
+            }
+            match asked {
+                Ok(Ok(Some(_))) => {
+                    tracing::info!(
+                        event = "container_wait_resumed",
+                        cell = %cell.scope,
+                        run,
+                        "the container still runs: its wait is held again"
+                    );
+                    break;
+                }
+                Ok(Ok(None)) => return Err(error),
+                Ok(Err(_)) | Err(_) => continue,
+            }
+        }
+    }
+}
 
 /// fork: whether this node's containers outlive its process
 /// (`CELLD_KEEP_CONTAINERS=1`; validated at start, `env_vars`). A self-hosted
@@ -876,17 +913,6 @@ pub async fn engine() -> anyhow::Result<Arc<ContainerEngine>> {
             };
             let engine = Arc::new(ContainerEngine::connect(backend, node, bucket, keep_containers()).await?);
             engine.arm_leftover_reap(LEFTOVER_GRACE, LEFTOVER_RETRY);
-            if engine.backend.reports_memory() {
-                // Ends when the engine does (the node's stop drops it).
-                let weak = Arc::downgrade(&engine);
-                asyncrt::spawn(async move {
-                    loop {
-                        asyncrt::sleep(IN_USE_POLL).await;
-                        let Some(engine) = weak.upgrade() else { return };
-                        engine.refresh_in_use().await;
-                    }
-                });
-            }
             Ok(engine)
         })
         .await
@@ -1338,65 +1364,6 @@ impl ContainerEngine {
             .map(|i| (i.route.clone(), cell.scope.clone(), state.run))
     }
 
-    /// The memory the node's running containers reserve: each its cap, or
-    /// what it uses plus room to grow once its engine has reported that
-    /// within `IN_USE_FRESH_MS` (`celld_logic::pressure::container_counted_bytes`).
-    /// A cell whose container is not running reserves nothing: a stopped
-    /// container holds no memory.
-    pub fn reserved_memory_bytes(&self) -> u64 {
-        let now = asyncrt::mono_ms();
-        self.cells
-            .lock()
-            .unwrap()
-            .values()
-            .filter_map(|cell| cell.counted_memory_bytes(now))
-            .sum()
-    }
-
-    /// fork: asks the engine what each running container holds and keeps
-    /// it on the container's current run, for `reserved_memory_bytes`.
-    ///
-    /// A reply answers only for the runs that were running when it was
-    /// asked, and only as of when it was asked: a run that ended or was
-    /// replaced (a new run under the same name) while the reply was on its
-    /// way takes none of it, so an old run's measure never discounts its
-    /// replacement; and the report is stamped with the time it was asked,
-    /// not the time it came back, so a late reply is never fresher than it
-    /// is. A reply later than `IN_USE_FRESH_MS` would be stale on arrival:
-    /// the request is cut there, and a stuck one can't hold up the next.
-    async fn refresh_in_use(&self) {
-        let asked_at = asyncrt::mono_ms();
-        let asked: HashMap<String, (Arc<CellContainer>, u64)> = self
-            .cells
-            .lock()
-            .unwrap()
-            .values()
-            .filter_map(|cell| {
-                let state = cell.state.lock().unwrap();
-                state.running.then(|| (cell.name.clone(), (cell.clone(), state.run)))
-            })
-            .collect();
-        let reply = asyncrt::timeout(Duration::from_millis(IN_USE_FRESH_MS), self.backend.memory_in_use()).await;
-        let reports = match reply {
-            Ok(Ok(reports)) => reports,
-            Ok(Err(error)) => {
-                tracing::debug!(error = %format!("{error:#}"), "container memory in use: no report");
-                return;
-            }
-            Err(_) => {
-                tracing::debug!("container memory in use: no report within {IN_USE_FRESH_MS} ms");
-                return;
-            }
-        };
-        for (name, bytes) in reports {
-            let Some((cell, run)) = asked.get(&name) else { continue };
-            let mut state = cell.state.lock().unwrap();
-            if state.running && state.run == *run {
-                state.info.in_use = Some((bytes, asked_at));
-            }
-        }
-    }
-
     /// This node's running containers per class.
     fn running_instances_by_class(&self) -> std::collections::BTreeMap<String, u64> {
         let mut counts = std::collections::BTreeMap::new();
@@ -1538,10 +1505,7 @@ impl ContainerEngine {
         let cell_ = cell.clone();
         let output = backend.follow_output(&cell.name, &cell.scope, run, adopted);
         asyncrt::spawn(async move {
-            let result = backend
-                .wait(&cell_.name)
-                .await
-                .map_err(|error| format!("{error:#}"));
+            let result = held_wait(&*backend, &cell_, run, REATTACH).await;
             if let Some(end) = output {
                 let latest = cell_.state.lock().unwrap().run == run;
                 end(latest).await;
@@ -1611,7 +1575,7 @@ impl ContainerEngine {
                     .unwrap_or_else(|| DEFAULT_INSTANCE_TYPE.to_string()),
             )
         });
-        let (_, memory_bytes) = instance
+        instance
             .resources()
             .ok_or_else(|| anyhow!("start(): {instance:?} is not an instance type"))?;
         let mut env: Vec<String> = DEFAULT_ENV.iter().map(|entry| entry.to_string()).collect();
@@ -1629,8 +1593,6 @@ impl ContainerEngine {
                 labels: params.labels.iter().cloned().collect(),
                 from_snapshot: params.snapshot.is_some(),
                 started: false,
-                memory_bytes,
-                in_use: None,
             };
             state.intercepts.iter().map(|i| i.rule.clone()).collect::<Vec<_>>()
         };
@@ -2080,6 +2042,75 @@ pub(crate) mod tests {
         }
     }
 
+    /// fork: the engine's side of its containers' waits. `cut` breaks every
+    /// wait held then, as an engine's restart (or a placer's, in front of
+    /// engines) cuts its connection; `end` ends them all with an exit. While
+    /// `down`, the engine answers no `running`; while `failing`, each wait
+    /// fails at once.
+    struct Waits {
+        asked: AtomicU64,
+        cuts: watch::Sender<u64>,
+        exit: watch::Sender<Option<RunExit>>,
+        down: AtomicBool,
+        failing: AtomicBool,
+        /// Each `running` ask is taken and held until this is false again.
+        stalled: watch::Sender<bool>,
+        looked: AtomicU64,
+    }
+
+    impl Default for Waits {
+        fn default() -> Waits {
+            Waits {
+                asked: AtomicU64::new(0),
+                cuts: watch::channel(0).0,
+                exit: watch::channel(None).0,
+                down: AtomicBool::new(false),
+                failing: AtomicBool::new(false),
+                stalled: watch::channel(false).0,
+                looked: AtomicU64::new(0),
+            }
+        }
+    }
+
+    impl Waits {
+        async fn wait(&self) -> anyhow::Result<RunExit> {
+            let (mut cuts, mut exit) = (self.cuts.subscribe(), self.exit.subscribe());
+            cuts.borrow_and_update();
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            if self.failing.load(Ordering::SeqCst) {
+                return Err(anyhow!("wait container failed with [500] the container's supervisor is gone"));
+            }
+            loop {
+                if let Some(exit) = *exit.borrow_and_update() {
+                    return Ok(exit);
+                }
+                crate::asyncrt::select! {
+                    _ = cuts.changed() => return Err(anyhow!("connection closed before message completed")),
+                    _ = exit.changed() => {}
+                }
+            }
+        }
+
+        fn cut(&self) {
+            self.cuts.send_modify(|n| *n += 1);
+        }
+
+        fn end(&self, exit: RunExit) {
+            self.exit.send_replace(Some(exit));
+        }
+
+        /// Until `n` waits have been asked, a few seconds at most.
+        async fn asked(&self, n: u64) {
+            for _ in 0..5000 {
+                if self.asked.load(Ordering::SeqCst) >= n {
+                    return;
+                }
+                asyncrt::sleep(Duration::from_millis(1)).await;
+            }
+            panic!("{n} waits were never asked");
+        }
+    }
+
     /// The fake engine: a start's image preparation (`has_image`) and its
     /// launch (`create_and_start`) can be held; a target can be refused,
     /// at launch and at install alike; an install can be slow; and each
@@ -2094,12 +2125,6 @@ pub(crate) mod tests {
         launched: Mutex<Vec<InterceptRule>>,
         installed: Mutex<Vec<InterceptRule>>,
         seen_by_exec: Mutex<Vec<Vec<String>>>,
-        in_use: Mutex<Vec<(String, u64)>>,
-        /// Runs once a report is sampled, before it is answered: what
-        /// happens to a container while the report is on its way.
-        in_use_meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-        /// How long a sampled report takes to be answered.
-        in_use_delay: Mutex<Option<std::time::Duration>>,
         /// fork: the containers the engine runs, by name (what a previous
         /// process left; what a start makes), and what it was told to remove
         /// and to start, in order. A removal can be held.
@@ -2116,6 +2141,8 @@ pub(crate) mod tests {
         stopped: Mutex<BTreeSet<String>>,
         /// Whether `reap` was asked.
         reaped: AtomicBool,
+        /// fork: its containers' waits.
+        waits: Waits,
     }
 
     impl Fake {
@@ -2168,6 +2195,14 @@ pub(crate) mod tests {
             Ok(())
         }
         async fn running(&self, name: &str) -> anyhow::Result<Option<Address>> {
+            self.waits.looked.fetch_add(1, Ordering::SeqCst);
+            let mut stalled = self.waits.stalled.subscribe();
+            while *stalled.borrow_and_update() {
+                let _ = stalled.changed().await;
+            }
+            if self.waits.down.load(Ordering::SeqCst) {
+                return Err(anyhow!("connect to the engine's socket: connection refused"));
+            }
             Ok(self.alive.lock().unwrap().contains(name).then_some(Address::None))
         }
         async fn create_and_start(&self, name: &str, launch: Launch) -> anyhow::Result<Address> {
@@ -2181,7 +2216,7 @@ pub(crate) mod tests {
             Ok(Address::None)
         }
         async fn wait(&self, _: &str) -> anyhow::Result<RunExit> {
-            std::future::pending().await
+            self.waits.wait().await
         }
         async fn signal(&self, _: &str, _: u32) -> anyhow::Result<()> {
             Ok(())
@@ -2217,20 +2252,6 @@ pub(crate) mod tests {
             }
             *self.installed.lock().unwrap() = intercepts.to_vec();
             Ok(())
-        }
-        fn reports_memory(&self) -> bool {
-            true
-        }
-        async fn memory_in_use(&self) -> anyhow::Result<Vec<(String, u64)>> {
-            let report = self.in_use.lock().unwrap().clone();
-            if let Some(meanwhile) = self.in_use_meanwhile.lock().unwrap().take() {
-                meanwhile();
-            }
-            let delay = *self.in_use_delay.lock().unwrap();
-            if let Some(delay) = delay {
-                asyncrt::sleep(delay).await;
-            }
-            Ok(report)
         }
         fn restores_snapshots(&self) -> bool {
             false
@@ -2309,88 +2330,6 @@ pub(crate) mod tests {
             asyncrt::sleep(Duration::from_millis(1)).await;
         }
         panic!("{n} intercepts were never recorded");
-    }
-
-    // Goal: a running container counts its cap until the engine reports
-    // what it uses, then that plus a quarter of its cap; a report older
-    // than IN_USE_FRESH_MS counts the cap again, a new run starts from its
-    // cap, and a container that is not running counts nothing.
-    #[test]
-    fn containers_count_what_they_use_once_reported() {
-        rt().block_on(async {
-            const MIB: u64 = 1 << 20;
-            let fake = Arc::new(Fake::default());
-            let engine = an_engine(&fake).await;
-            let cell = a_box();
-            engine.cells.lock().unwrap().insert(cell.scope.clone(), cell.clone());
-            let params = || StartParams {
-                instance: Some(Instance::Custom { vcpu: 2.0, memory_mib: 6144, disk_mb: 16_000 }),
-                ..start_img()
-            };
-            let run = cell.begin_run();
-            engine.start(&cell, run, params()).await.expect("started");
-            let cap = 6144 * MIB;
-            assert_eq!(engine.reserved_memory_bytes(), cap, "no report yet");
-            *fake.in_use.lock().unwrap() = vec![(cell.name.clone(), 300 * MIB), ("someone-else".into(), 1)];
-            engine.refresh_in_use().await;
-            assert_eq!(engine.reserved_memory_bytes(), 300 * MIB + cap / 4);
-            let at = cell.state.lock().unwrap().info.in_use.expect("reported").1;
-            assert_eq!(cell.counted_memory_bytes(at + IN_USE_FRESH_MS), Some(300 * MIB + cap / 4));
-            assert_eq!(cell.counted_memory_bytes(at + IN_USE_FRESH_MS + 1), Some(cap), "stale: the cap");
-            let run = cell.begin_run();
-            engine.start(&cell, run, params()).await.expect("started again");
-            assert_eq!(engine.reserved_memory_bytes(), cap, "a new run starts from its cap");
-            cell.state.lock().unwrap().running = false;
-            engine.refresh_in_use().await;
-            assert_eq!(engine.reserved_memory_bytes(), 0, "not running");
-            assert_eq!(cell.state.lock().unwrap().info.in_use, None, "a stopped container takes no report");
-        });
-    }
-
-    // Goal: a report answers only for the run it was asked about. Invalid
-    // (a review found it): the engine samples run A, A ends and run B
-    // starts under the same name before the reply lands; B takes none of
-    // A's measure and counts its cap until B itself is reported.
-    #[test]
-    fn an_old_runs_report_never_discounts_its_replacement() {
-        rt().block_on(async {
-            const MIB: u64 = 1 << 20;
-            let fake = Arc::new(Fake::default());
-            let engine = an_engine(&fake).await;
-            let cell = a_box();
-            engine.cells.lock().unwrap().insert(cell.scope.clone(), cell.clone());
-            let run = cell.begin_run();
-            engine.start(&cell, run, start_img()).await.expect("started");
-            *fake.in_use.lock().unwrap() = vec![(cell.name.clone(), 300 * MIB)];
-            let replaced = cell.clone();
-            *fake.in_use_meanwhile.lock().unwrap() = Some(Box::new(move || {
-                replaced.begin_run();
-            }));
-            engine.refresh_in_use().await;
-            assert_eq!(cell.state.lock().unwrap().info.in_use, None, "run B took run A's report");
-        });
-    }
-
-    // Goal: a reply that comes back after IN_USE_FRESH_MS is never counted
-    // as fresh. Invalid (a review found it): the engine samples 300 MiB,
-    // the reply is delayed past the freshness window; it must not be
-    // stamped at its arrival and count as new.
-    #[test]
-    fn a_late_report_is_never_fresh() {
-        rt().block_on(async {
-            const MIB: u64 = 1 << 20;
-            let fake = Arc::new(Fake::default());
-            let engine = an_engine(&fake).await;
-            let cell = a_box();
-            engine.cells.lock().unwrap().insert(cell.scope.clone(), cell.clone());
-            let run = cell.begin_run();
-            engine.start(&cell, run, start_img()).await.expect("started");
-            *fake.in_use.lock().unwrap() = vec![(cell.name.clone(), 300 * MIB)];
-            *fake.in_use_delay.lock().unwrap() = Some(Duration::from_millis(IN_USE_FRESH_MS + 100));
-            engine.refresh_in_use().await;
-            let fresh = cell.state.lock().unwrap().info.in_use.filter(|(_, at)| asyncrt::mono_ms().saturating_sub(*at) <= IN_USE_FRESH_MS);
-            assert_eq!(fresh, None, "a report older than the window counted as fresh");
-        });
     }
 
     // Goal (review round 2, finding 1): a rule set while the start prepares
@@ -2537,6 +2476,135 @@ pub(crate) mod tests {
 
     fn exit(code: i64) -> Result<RunExit, String> {
         Ok(RunExit { code, destroyed: false })
+    }
+
+    /// A started run of `fake`'s, its container running and its wait held.
+    async fn a_held_run(fake: &Arc<Fake>) -> (Arc<ContainerEngine>, Arc<CellContainer>, u64) {
+        let engine = an_engine(fake).await;
+        let cell = a_box();
+        let run = cell.begin_run();
+        engine.start(&cell, run, start_img()).await.unwrap();
+        fake.alive.lock().unwrap().insert(cell.name.clone());
+        fake.waits.asked(1).await;
+        (engine, cell, run)
+    }
+
+    /// Until `run` of `cell` has ended, a few seconds at most.
+    async fn ended_within(cell: &CellContainer, run: u64) -> Result<RunExit, String> {
+        for _ in 0..500 {
+            if let Some(outcome) = cell.ended(run) {
+                return outcome;
+            }
+            asyncrt::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("run {run} never ended");
+    }
+
+    // fork (FIN-1242) Goal: a run whose held wait breaks (its engine, or a
+    // placer in front of engines, restarted while the container ran on) is
+    // not ended: its engine is asked until it answers, the wait is held
+    // again, and the run ends only with the exit its engine tells. Before,
+    // the cut read as the run's end, and its object's next start was
+    // refused (409, already running). Valid: cut while the engine doesn't
+    // answer for two asks, then does. Replay: cut again, held again.
+    #[test]
+    fn a_cut_wait_takes_its_running_container_back() {
+        rt().block_on(async {
+            let fake = Arc::new(Fake::default());
+            let (engine, cell, run) = a_held_run(&fake).await;
+            fake.waits.down.store(true, Ordering::SeqCst);
+            fake.waits.cut();
+            asyncrt::sleep(Duration::from_millis(2500)).await;
+            assert_eq!(cell.ended(run), None, "a cut wait is not the run's end");
+            assert!(cell.running(), "it runs on while its engine doesn't answer");
+            fake.waits.down.store(false, Ordering::SeqCst);
+            fake.waits.asked(2).await;
+            fake.waits.cut();
+            fake.waits.asked(3).await;
+            assert_eq!(cell.ended(run), None, "replay: cut again, held again");
+            assert!(cell.running());
+            assert!(fake.started.lock().unwrap().len() == 1, "never started again");
+            fake.waits.end(RunExit { code: 0, destroyed: false });
+            assert_eq!(engine.monitor(&cell, run).await, exit(0), "the exit its engine tells");
+            assert!(!cell.running());
+        });
+    }
+
+    // fork (FIN-1242) Goal: invalid: a cut wait whose container is gone (an
+    // engine that restarted lost it) ends its run with the wait's error,
+    // as before; one its object destroyed meanwhile ends destroyed.
+    #[test]
+    fn a_cut_wait_of_a_container_gone_ends_its_run() {
+        rt().block_on(async {
+            let fake = Arc::new(Fake::default());
+            let (_engine, cell, run) = a_held_run(&fake).await;
+            fake.alive.lock().unwrap().remove(&cell.name);
+            fake.waits.cut();
+            let outcome = ended_within(&cell, run).await;
+            assert!(outcome.as_ref().is_err_and(|e| e.contains("connection closed")), "{outcome:?}");
+            assert_eq!(fake.waits.asked.load(Ordering::SeqCst), 1, "never held again");
+            assert!(!cell.running());
+
+            let fake = Arc::new(Fake::default());
+            let (engine, cell, run) = a_held_run(&fake).await;
+            fake.waits.down.store(true, Ordering::SeqCst);
+            fake.waits.cut();
+            engine.destroy(&cell).await.unwrap();
+            assert_eq!(ended_within(&cell, run).await, Ok(RunExit { code: 137, destroyed: true }));
+
+            // destroyed while its engine is asked, and the engine then says
+            // its name runs (a new start's): ended destroyed, never waiting
+            // on that later run
+            let fake = Arc::new(Fake::default());
+            let (engine, cell, run) = a_held_run(&fake).await;
+            fake.waits.stalled.send_replace(true);
+            fake.waits.cut();
+            for _ in 0..500 {
+                if fake.waits.looked.load(Ordering::SeqCst) > 0 {
+                    break;
+                }
+                asyncrt::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(fake.waits.looked.load(Ordering::SeqCst) > 0, "its engine asked");
+            engine.destroy(&cell).await.unwrap();
+            fake.alive.lock().unwrap().insert(cell.name.clone());
+            fake.waits.stalled.send_replace(false);
+            assert_eq!(ended_within(&cell, run).await, Ok(RunExit { code: 137, destroyed: true }));
+            assert_eq!(fake.waits.asked.load(Ordering::SeqCst), 1, "never held on the later run");
+        });
+    }
+
+    // fork (FIN-1242) Goal: the take-back is bounded. An engine that never
+    // answers, one that takes each ask and never answers it, and one whose
+    // every wait fails at once though it says the container runs, end the
+    // run with the wait's error at `max`.
+    #[test]
+    fn a_wait_that_keeps_breaking_ends_its_run_at_its_bound() {
+        rt().block_on(async {
+            let bounds = Reattach { every: Duration::from_millis(10), max: Duration::from_secs(1), ask: Duration::from_millis(50) };
+            let fake = Arc::new(Fake::default());
+            let cell = a_box();
+            let run = cell.begin_run();
+            fake.alive.lock().unwrap().insert(cell.name.clone());
+            fake.waits.down.store(true, Ordering::SeqCst);
+            fake.waits.failing.store(true, Ordering::SeqCst);
+            let t0 = asyncrt::mono_ms();
+            let outcome = held_wait(&*fake, &cell, run, bounds).await;
+            assert!(outcome.as_ref().is_err_and(|e| e.contains("its waits broke for 1 s")), "{outcome:?}");
+            assert!(asyncrt::mono_ms() - t0 >= 1000);
+            fake.waits.down.store(false, Ordering::SeqCst);
+            fake.waits.stalled.send_replace(true);
+            let t0 = asyncrt::mono_ms();
+            let outcome = asyncrt::timeout(Duration::from_secs(5), held_wait(&*fake, &cell, run, bounds)).await.expect("ended, never held by an ask unanswered");
+            assert!(outcome.as_ref().is_err_and(|e| e.contains("its waits broke for 1 s")), "{outcome:?}");
+            assert!((1000..3000).contains(&(asyncrt::mono_ms() - t0)), "at its bound, though no ask was answered");
+            fake.waits.stalled.send_replace(false);
+            let asked = fake.waits.asked.load(Ordering::SeqCst);
+            let outcome = held_wait(&*fake, &cell, run, bounds).await;
+            assert!(outcome.as_ref().is_err_and(|e| e.contains("supervisor is gone")), "{outcome:?}");
+            let held = fake.waits.asked.load(Ordering::SeqCst) - asked;
+            assert!((20..=101).contains(&held), "held again each `every`, to the bound: {held}");
+        });
     }
 
     // Goal (review of the stack, finding 2): a monitor() of a run keeps that

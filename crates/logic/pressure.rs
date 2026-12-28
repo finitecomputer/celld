@@ -22,7 +22,8 @@ pub struct PressureConfig {
     /// and `CELLD_MAX_RSS_MB` sets it.
     pub high_bytes: Option<u64>,
     /// An absolute ceiling on the cgroup charge, or process RSS when the
-    /// process has no readable cgroup: 95% of the available memory.
+    /// process has no readable cgroup: 95% of the memory the node may use
+    /// ([`node_memory_bytes`]).
     ///
     /// `high_bytes` applies to allocator-adjusted RSS and to the active cgroup
     /// working set after the same allocator adjustment. The adjustment lets a
@@ -34,7 +35,12 @@ pub struct PressureConfig {
     /// `memory.current`, so kernel charges outside process RSS cannot hide
     /// from it.
     ///
-    /// It is a fixed share of the machine and is never derived from
+    /// fork: it measures the node's own charge alone, as the ceiling does,
+    /// so the node's containers cannot trip it either; and a node given its
+    /// share of a machine (`CELLD_MEMORY_MB`) draws it in that share, where
+    /// the node's own pages are what it guards.
+    ///
+    /// It is a fixed share of that memory and is never derived from
     /// `high_bytes`. A first attempt placed it "at least 125% of the ceiling",
     /// which put it at exactly 100% of the machine for the default ceiling of
     /// 80% -- above anything the kernel would let the process reach, so the
@@ -90,17 +96,14 @@ pub struct Load {
     /// limit constrains, including charges that process RSS does not contain.
     /// `None` outside a readable Linux memory cgroup.
     pub cgroup_current_bytes: Option<u64>,
-    /// Memory the node commits to its containers, outside this process.
-    ///
-    /// A container runs in its own cgroup, a sibling of the node's, so its
-    /// memory is in neither the process RSS nor the node's cgroup charge. It
-    /// is real memory on the machine all the same. Each running container
-    /// counts as [`container_counted_bytes`] says: its instance-type cap
-    /// until its engine reports what it uses, then that plus room to grow.
-    /// Both measurements add it: the ordinary ceiling so the node stops
-    /// taking cells before the machine fills, and the hard cap so the
-    /// absolute limit sees the whole charge.
-    pub container_reserved_bytes: u64,
+    // fork: no term for the node's containers. A container runs in its own
+    // cgroup, a sibling of the node's, so its memory is in neither
+    // measurement above, and it stays out: its engine admits containers by
+    // a budget of its own (sandcastle's `memory_mib_max`) and refuses a
+    // start past it, and an engine may run them on another machine.
+    // Counting them here too counted them twice, and closed the node to
+    // every new cell while its containers were big, which evicting cells
+    // cannot shrink.
 }
 
 impl Load {
@@ -115,17 +118,13 @@ impl Load {
             .cgroup_working_set_bytes
             .unwrap_or_default()
             .saturating_sub(allocator_slack);
-        self.in_use_bytes
-            .max(cgroup_in_use)
-            .saturating_add(self.container_reserved_bytes)
+        self.in_use_bytes.max(cgroup_in_use)
     }
 
     /// The hard pressure measurement. `memory.current` is authoritative when
     /// present because the cgroup limit constrains it, not process RSS.
     pub fn hard_bytes(self) -> u64 {
-        self.cgroup_current_bytes
-            .unwrap_or(self.rss_bytes)
-            .saturating_add(self.container_reserved_bytes)
+        self.cgroup_current_bytes.unwrap_or(self.rss_bytes)
     }
 
     pub fn metric_bytes(self, metric: Metric) -> u64 {
@@ -133,35 +132,6 @@ impl Load {
             Metric::InUse => self.memory_bytes(),
             Metric::Rss => self.hard_bytes(),
         }
-    }
-}
-
-/// The share of a container's cap counted on top of what it uses, as room to
-/// grow between samples: a quarter.
-pub const CONTAINER_HEADROOM_DIVISOR: u64 = 4;
-
-/// What one running container counts against the node's memory.
-///
-/// `cap` is its instance type's memory, which its engine enforces as the
-/// container's hard limit. `in_use` is what the engine last reported the
-/// container holding that the machine cannot take back (a krun VM's charge
-/// less the host's page cache of its disks), or `None` when there is no
-/// fresh report: an engine that reports none (Docker), a container still
-/// starting, or an engine that stopped answering.
-///
-/// Without a report the cap counts, as it always did: a container can grow
-/// to it at any moment. With one, an idle computer holding 300 MiB of a
-/// 6 GiB cap counts 300 MiB plus a quarter of its cap, so a node admits by
-/// what its containers use and not by what they may use; counting caps
-/// turned a 12 GiB box away from its second computer. The quarter is room
-/// to grow between reports. The count never passes the cap, which is all
-/// the container can ever hold.
-pub fn container_counted_bytes(cap: u64, in_use: Option<u64>) -> u64 {
-    match in_use {
-        None => cap,
-        Some(bytes) => bytes
-            .saturating_add(cap / CONTAINER_HEADROOM_DIVISOR)
-            .min(cap),
     }
 }
 
@@ -173,6 +143,28 @@ pub const SHED_MEMORY: &str = "memory";
 /// crossed the absolute cap. The string keeps its established telemetry name,
 /// but a Linux container decides it from `memory.current`.
 pub const SHED_RSS_HARD: &str = "rss-hard";
+
+/// fork: the memory the node may use, which its lines are drawn in
+/// ([`PressureConfig::from_limits`]): `CELLD_MEMORY_MB` (`setting_mb`, in
+/// MiB) when set, never past what the process detects (its cgroup's limit,
+/// else the machine's memory); otherwise what it detects, and `None` when
+/// that is nothing usable. A setting of 0 is refused where it is read
+/// (`env_vars`, positive); here it counts as no setting, never as a node
+/// with no memory, which would latch on its first sample.
+///
+/// The setting is for a machine the node shares with something that has a
+/// budget of its own, such as a container engine admitting computers by its
+/// `memory_mib_max`: there the node's share is the memory it may use, and
+/// the machine's is not.
+pub fn node_memory_bytes(setting_mb: Option<u64>, detected_bytes: Option<u64>) -> Option<u64> {
+    match setting_mb {
+        None | Some(0) => detected_bytes,
+        Some(megabytes) => {
+            let bytes = megabytes.saturating_mul(1024 * 1024);
+            Some(detected_bytes.map_or(bytes, |detected| bytes.min(detected)))
+        }
+    }
+}
 
 impl PressureConfig {
     /// Build the watermarks from the machine and the operator's setting.
@@ -345,44 +337,61 @@ mod tests {
     use super::*;
 
     const GIB: u64 = 1 << 30;
-    const MIB: u64 = 1 << 20;
 
-    // Goal: a container counts its cap until its engine reports, then what
-    // it uses plus a quarter of its cap, never past the cap.
-    #[test]
-    fn a_container_counts_what_it_uses_plus_room() {
-        let cap = 6 * GIB;
-        assert_eq!(container_counted_bytes(cap, None), cap, "no report: the cap");
-        assert_eq!(
-            container_counted_bytes(cap, Some(300 * MIB)),
-            300 * MIB + 1536 * MIB,
-            "an idle computer"
-        );
-        assert_eq!(container_counted_bytes(cap, Some(5 * GIB)), cap, "never past the cap");
-        assert_eq!(container_counted_bytes(cap, Some(u64::MAX)), cap);
-        assert_eq!(container_counted_bytes(cap, Some(0)), cap / 4);
-        assert_eq!(container_counted_bytes(256 * MIB, Some(10 * MIB)), 74 * MIB, "lite");
-    }
-
-    // Goal: on a 12 GiB machine, at the default ceiling, idle computers
-    // counted by use leave room where their caps did not.
-    #[test]
-    fn idle_computers_fit_where_caps_did_not() {
-        let config = PressureConfig::from_limits(Some(12 * GIB), None);
-        let node = |containers: u64| Load {
-            resident_cells: 1,
-            rss_bytes: 400 * MIB,
-            in_use_bytes: 400 * MIB,
+    fn node(in_use_bytes: u64, rss_bytes: u64) -> Load {
+        Load {
+            resident_cells: 40,
+            rss_bytes,
+            in_use_bytes,
             cgroup_working_set_bytes: None,
             cgroup_current_bytes: None,
-            container_reserved_bytes: containers,
-        };
-        let shed = |load| config.classify(load, Latches::default()).1;
-        let caps = |n: u64| n * container_counted_bytes(6 * GIB, None);
-        let used = |n: u64| n * container_counted_bytes(6 * GIB, Some(300 * MIB));
-        assert_eq!(shed(node(caps(1))), None);
-        assert!(shed(node(caps(2))).is_some(), "two caps: shedding, so no third");
-        assert_eq!(shed(node(used(5))), None, "five idle computers");
-        assert_eq!(shed(node(used(6))), Some(SHED_MEMORY));
+        }
+    }
+
+    // Goal (FIN-1237): computers never close the node to cells. Measured
+    // on the lab's 14 GiB box, two computers holding 4.6 GB each: the node
+    // itself held 0.74 GB of its 11.7 GB line, and still shed, refusing
+    // every new cell, because it counted the computers' 12.5 GB as its
+    // own. The sample is the node's own memory alone, so it admits; and the
+    // node over its own line still sheds, and recovers below it.
+    #[test]
+    fn computers_never_close_the_node_to_cells() {
+        let machine = 14_298_344 * 1024; // the box's MemTotal
+        let config = PressureConfig::from_limits(Some(machine), None);
+        assert_eq!(config.high_bytes, Some(11_713_203_404), "the line it shed on");
+        let (latches, reason) = config.classify(node(743_609_816, 803_872_768), Latches::default());
+        assert_eq!(reason, None, "the node with big computers admits");
+        assert!(config.has_headroom(node(743_609_816, 803_872_768)));
+        let (latches, reason) = config.classify(node(12 * GIB, 12 * GIB), latches);
+        assert_eq!(reason, Some(SHED_MEMORY), "over its own line, it sheds");
+        let (latches, reason) = config.classify(node(10 * GIB, 10 * GIB), latches);
+        assert_eq!(reason, Some(SHED_MEMORY), "held until below 80% of its line");
+        assert_eq!(config.classify(node(8 * GIB, 8 * GIB), latches).1, None, "released");
+    }
+
+    // Goal: a node told the memory it may use (`CELLD_MEMORY_MB`, on a
+    // machine whose computers have their own budget) draws both lines in
+    // it: the ceiling at 80%, the absolute cap at 95%. The setting never
+    // goes past a cgroup's limit, and without it the node uses what it
+    // detects. Invalid: 0, never a node with no memory (refused where it
+    // is read; here it counts as no setting).
+    #[test]
+    fn a_node_draws_its_lines_in_the_memory_it_may_use() {
+        let box_vm = 112 * GIB;
+        let share = node_memory_bytes(Some(6 * 1024), Some(box_vm)).expect("a share");
+        assert_eq!(share, 6 * GIB);
+        let config = PressureConfig::from_limits(Some(share), None);
+        assert_eq!(config.high_bytes, Some(6 * GIB / 5 * 4));
+        assert_eq!(config.rss_hard_bytes, Some(6 * GIB / 100 * 95));
+        assert_eq!(config.classify(node(2 * GIB, 2 * GIB), Latches::default()).1, None);
+        assert_eq!(config.classify(node(5 * GIB, 5 * GIB), Latches::default()).1, Some(SHED_MEMORY));
+        // pages the allocator keeps count against the cap of its share
+        assert_eq!(config.classify(node(2 * GIB, 6 * GIB), Latches::default()).1, Some(SHED_RSS_HARD));
+        assert_eq!(node_memory_bytes(Some(8 * 1024), Some(4 * GIB)), Some(4 * GIB), "never past the cgroup's");
+        assert_eq!(node_memory_bytes(None, Some(box_vm)), Some(box_vm), "unset: what it detects");
+        assert_eq!(node_memory_bytes(Some(6 * 1024), None), Some(6 * GIB), "a machine it can't read");
+        assert_eq!(node_memory_bytes(Some(0), Some(box_vm)), Some(box_vm), "0 is no setting");
+        assert_eq!(node_memory_bytes(None, None), None);
+        assert_eq!(node_memory_bytes(Some(u64::MAX), Some(box_vm)), Some(box_vm), "saturates, then the machine's");
     }
 }

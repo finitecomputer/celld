@@ -358,6 +358,9 @@ TUNING:
                                   (default: 120000; 0 disables)
   CELLD_REBALANCE_INTERVAL_MS     Ownership balancing sample interval
                                   (default: 5000; 0 disables)
+  CELLD_FLEET_SAMPLE_MS           With balancing off, the fleet sample's
+                                  interval (default: 5000): a single node
+                                  can take it far longer
   CELLD_PLACEMENT_WEIGHT          Relative ownership share (default: the
                                   CPU count)
   CELLD_IDLE_EVICT_S              Idle-cell eviction age (disabled unless set)
@@ -370,6 +373,8 @@ TUNING:
   CELLD_MAX_ASSET_FILE_BYTES      Per-file asset limit (default: 25 MiB)
   CELLD_MAX_DYNAMIC_WORKER_CODE_BYTES  Loaded module total (default: 64 MiB)
   CELLD_PRESSURE_OWNERSHIP        release to rebalance, sticky to cache locally
+  CELLD_MEMORY_MB                 The memory the node may use, beside an engine with a
+                                  budget of its own (default: the machine's)
   CELLD_MAX_RSS_MB                Active-memory shed threshold (default: 80%; 0 disables)
   CELLD_ALARM_RESIDENT_MS         Near-alarm residency window
   CELLD_WAKER_TICK_MS             Orphan-alarm scan interval

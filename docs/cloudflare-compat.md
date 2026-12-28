@@ -156,6 +156,10 @@ The `tail` and `email` handlers are unavailable.
 - celld expires an unclaimed and inactive HTTP stream after 60 seconds. A
   successful stream operation starts a new 60-second period.
 - An expired or unknown stream reports an error instead of EOF.
+- A body stream a request received (an R2 object's, a response's) is that
+  request's to pass on as a subrequest's body, once. In a Durable Object,
+  workerd also lets the object's later requests pass it on; celld refuses
+  them ("the body stream is not owned").
 
 ### [WebSockets](https://developers.cloudflare.com/workers/runtime-apis/websockets/)
 

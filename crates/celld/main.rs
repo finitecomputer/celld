@@ -1423,7 +1423,12 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
             let Routed { request, route } = app
                 .request(scope.clone())
                 .await
-                .map_err(|error| anyhow::anyhow!("route RPC {scope}: {error:?}"))?;
+                // fork: a node with no room refuses an RPC in the same
+                // words as a fetch (`RoutedRequestError`, Cloudflare's)
+                .map_err(|error| match error {
+                    RequestError::CapacityExhausted => anyhow::Error::new(RoutedRequestError(error)),
+                    other => anyhow::anyhow!("route RPC {scope}: {other:?}"),
+                })?;
             let (node, addr, epoch, peer_protocol) = match route {
                 Route::Local => {
                     let local_request_id = local_dispatch_request_id(None);
@@ -3792,10 +3797,14 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     // The shared fleet sample's interval: the balancing interval, or the
     // format gate's when balancing is off. Every reader of the sample, the
     // balancing tick, placement and recruitment, judges freshness by it.
+    // A node with balancing off may sample less often
+    // (CELLD_FLEET_SAMPLE_MS): a single node's fleet is itself, so each
+    // sample is a bucket write that tells no one anything new, and the
+    // format gate judges a view at the instant it was taken.
     let fleet_sample_ms = if rebalance_interval_ms > 0 {
         rebalance_interval_ms
     } else {
-        FORMAT_GATE_SAMPLE_MS
+        celld::env_vars::positive::<u64>("CELLD_FLEET_SAMPLE_MS")?.unwrap_or(FORMAT_GATE_SAMPLE_MS)
     };
     let max_releases = celld::env_vars::positive::<usize>("CELLD_RELEASES")?
         .unwrap_or(DEFAULT_MAX_CONCURRENT_RELEASES);
@@ -4585,6 +4594,13 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                         // At info with the chain: a failed tick closes the
                         // format gate, and a fleet run has to say why.
                         tracing::info!(event = "fleet_sample_failed", error = format!("{error:#}"));
+                        // A failed sample is retried at the format gate's own
+                        // interval, not a longer CELLD_FLEET_SAMPLE_MS: the
+                        // gate stays closed until a sample succeeds, and a
+                        // closed gate makes a takeover clone the whole cell.
+                        if sample_ms > FORMAT_GATE_SAMPLE_MS {
+                            tick.reset_after(std::time::Duration::from_millis(FORMAT_GATE_SAMPLE_MS));
+                        }
                         // A missing or in-flight refresh cannot keep granting
                         // format permission from an earlier fleet membership.
                         (now_ms, Vec::new())
@@ -5402,6 +5418,11 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             }
         }
     };
+    // The dispatch sets are not polled from here on, so a preserve takes no
+    // further request, not even a Queue broker's (actor.rs, `BeginPreserve`).
+    if shutdown_mode == ShutdownMode::Preserve {
+        let _ = app.tx.send(Message::EndPreserveDrain);
+    }
     let _ = connection_drain_tx.send(true);
     let _ = drain_connection_tx.send(true);
     // Release the token whether or not the drain completed: the process is
